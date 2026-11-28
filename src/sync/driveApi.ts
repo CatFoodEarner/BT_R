@@ -1,3 +1,5 @@
+import { clearCachedAccessToken } from './googleAuth';
+
 export interface DriveFileMeta {
   id: string;
   name: string;
@@ -19,6 +21,21 @@ async function authFetch(url: string, token: string, init?: RequestInit): Promis
   });
   if (!res.ok) {
     const body = await res.text().catch(() => '');
+    const isInsufficientScope =
+      res.status === 403 &&
+      (body.includes('insufficient authentication scopes') ||
+        body.includes('Insufficient Permission'));
+
+    if (res.status === 401 || isInsufficientScope) {
+      clearCachedAccessToken();
+    }
+    if (isInsufficientScope) {
+      throw new Error(
+        'Google Drive 권한이 부여되지 않았습니다 (403).\n' +
+          '1) 다시 로그인할 때 동의 화면에서 "Google Drive의 모든 파일..." 체크박스를 꼭 체크해 주세요.\n' +
+          '2) Google Cloud Console → OAuth 동의 화면 → 데이터 액세스(범위)에 ".../auth/drive"가 등록되어 있는지 확인해 주세요.'
+      );
+    }
     throw new Error(`Google Drive API 오류 (${res.status}): ${body.slice(0, 200)}`);
   }
   return res;

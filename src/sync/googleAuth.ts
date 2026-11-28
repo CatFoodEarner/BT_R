@@ -6,6 +6,7 @@ declare global {
           initTokenClient: (config: {
             client_id: string;
             scope: string;
+            include_granted_scopes?: boolean;
             callback: (resp: TokenResponse) => void;
             error_callback?: (err: unknown) => void;
           }) => { requestAccessToken: (opts?: { prompt?: string }) => void };
@@ -19,6 +20,7 @@ declare global {
 export interface TokenResponse {
   access_token?: string;
   expires_in?: number;
+  scope?: string;
   error?: string;
   error_description?: string;
 }
@@ -29,8 +31,9 @@ export interface GoogleUserInfo {
   picture?: string;
 }
 
+const DRIVE_SCOPE_FULL = 'https://www.googleapis.com/auth/drive';
 const DRIVE_SCOPES = [
-  'https://www.googleapis.com/auth/drive',
+  DRIVE_SCOPE_FULL,
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
 ].join(' ');
@@ -38,6 +41,7 @@ const DRIVE_SCOPES = [
 let gsiLoadPromise: Promise<void> | null = null;
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
+let grantedDriveScope = false;
 
 export function loadGsiScript(): Promise<void> {
   if (window.google?.accounts?.oauth2) return Promise.resolve();
@@ -65,7 +69,7 @@ export function loadGsiScript(): Promise<void> {
 }
 
 export function getCachedAccessToken(): string | null {
-  if (cachedToken && Date.now() < tokenExpiresAt - 30_000) {
+  if (cachedToken && grantedDriveScope && Date.now() < tokenExpiresAt - 30_000) {
     return cachedToken;
   }
   return null;
@@ -81,6 +85,12 @@ export function clearCachedAccessToken(): void {
   }
   cachedToken = null;
   tokenExpiresAt = 0;
+  grantedDriveScope = false;
+}
+
+function hasDriveScope(scopeStr?: string): boolean {
+  if (!scopeStr) return true; // If GIS omits scope in response, verify on API call
+  return /(?:^|\s)https:\/\/www\.googleapis\.com\/auth\/drive(?:\s|$)/.test(scopeStr);
 }
 
 export async function requestGoogleAccessToken(
@@ -88,7 +98,8 @@ export async function requestGoogleAccessToken(
   interactive = true
 ): Promise<string> {
   const existing = getCachedAccessToken();
-  if (existing) return existing;
+  if (existing && !interactive) return existing;
+  if (existing && interactive && grantedDriveScope) return existing;
 
   if (!clientId.trim()) {
     throw new Error('Google OAuth Client ID가 설정되지 않았습니다.');
@@ -104,20 +115,33 @@ export async function requestGoogleAccessToken(
     const client = oauth2.initTokenClient({
       client_id: clientId.trim(),
       scope: DRIVE_SCOPES,
+      include_granted_scopes: true,
       callback: (resp) => {
         if (resp.error || !resp.access_token) {
           reject(new Error(resp.error_description || resp.error || 'Google 인증 실패'));
           return;
         }
+        if (!hasDriveScope(resp.scope)) {
+          cachedToken = null;
+          tokenExpiresAt = 0;
+          grantedDriveScope = false;
+          reject(
+            new Error(
+              'Google 로그인 동의 화면에서 "Google Drive의 모든 파일 보기, 수정, 만들기 및 삭제" 체크박스를 선택한 뒤 [계속]을 눌러주세요.'
+            )
+          );
+          return;
+        }
         cachedToken = resp.access_token;
         tokenExpiresAt = Date.now() + (resp.expires_in ?? 3600) * 1000;
+        grantedDriveScope = true;
         resolve(resp.access_token);
       },
       error_callback: (err) => {
         reject(new Error(err instanceof Error ? err.message : 'Google 로그인 창이 닫혔습니다.'));
       },
     });
-    client.requestAccessToken({ prompt: interactive ? 'consent' : '' });
+    client.requestAccessToken({ prompt: interactive ? 'consent select_account' : '' });
   });
 }
 

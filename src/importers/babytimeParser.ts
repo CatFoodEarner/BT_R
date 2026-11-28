@@ -12,12 +12,14 @@ export interface ParseTextResult {
   records: BabyRecord[];
   warnings: string[];
   imageRefs: string[];
+  inferredBirthDate?: string;
 }
 
 export interface ImportResult {
   records: BabyRecord[];
   photos: PhotoAsset[];
   babyPhotoDataUrl?: string;
+  inferredBirthDate?: string;
   warnings: string[];
   totalBlocks: number;
   deduplicatedCount: number;
@@ -126,12 +128,148 @@ function mapDiaperKind(val: string): DiaperKind {
   return 'both';
 }
 
+function isDiaryFormat(cleanText: string): boolean {
+  const head = cleanText.slice(0, 600);
+  return /(?:^|\n)\s*date\s*:/m.test(head) && /(?:^|\n)\s*day\s*:/m.test(head);
+}
+
+function inferBirthDateFromDay(dateStr: string, dayNum: number): string | undefined {
+  const m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m || !Number.isFinite(dayNum) || dayNum < 1) return undefined;
+  const dt = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]) - (dayNum - 1)));
+  return dt.toISOString().slice(0, 10);
+}
+
+export function parseBabytimeDiaryText(
+  text: string,
+  sourceName = 'diary_import',
+  createdBy = 'babytime_import'
+): ParseTextResult {
+  const clean = text.replace(/^\uFEFF/, '');
+  const rawBlocks = clean
+    .split(/={5,}/)
+    .map((b) => b.trim())
+    .filter(Boolean);
+
+  const records: BabyRecord[] = [];
+  const warnings: string[] = [];
+  const imageRefs: string[] = [];
+  let inferredBirthDate: string | undefined;
+
+  for (let idx = 0; idx < rawBlocks.length; idx++) {
+    const block = rawBlocks[idx];
+    const normBlock = block
+      .split(/\r?\n/)
+      .map((l) => l.trimEnd())
+      .join('\n')
+      .trim();
+
+    const lines = normBlock.split('\n');
+    let dayNum: number | undefined;
+    let dateStr: string | undefined;
+    let weightKg: number | undefined;
+    let heightCm: number | undefined;
+    let headCm: number | undefined;
+    let contentLines: string[] = [];
+    let currentKey: string | null = null;
+    const blockPhotoIds: string[] = [];
+
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      const keyMatch = line.match(/^(day|date|weight|height|head|content|image)\s*:(.*)$/i);
+      if (keyMatch) {
+        currentKey = keyMatch[1].toLowerCase();
+        const val = keyMatch[2].trim();
+        switch (currentKey) {
+          case 'day': {
+            const n = parseInt(val, 10);
+            if (Number.isFinite(n)) dayNum = n;
+            break;
+          }
+          case 'date': {
+            const dm = val.match(/^(\d{4}-\d{2}-\d{2})/);
+            if (dm) dateStr = dm[1];
+            break;
+          }
+          case 'weight': {
+            const { num } = parseNumberAndUnit(val);
+            if (num !== undefined) weightKg = num;
+            break;
+          }
+          case 'height': {
+            const { num } = parseNumberAndUnit(val);
+            if (num !== undefined) heightCm = num;
+            break;
+          }
+          case 'head': {
+            const { num } = parseNumberAndUnit(val);
+            if (num !== undefined) headCm = num;
+            break;
+          }
+          case 'content':
+            if (val) contentLines.push(val);
+            break;
+          case 'image':
+            if (val) {
+              const filename = val.split('/').pop() || val;
+              blockPhotoIds.push(filename);
+              imageRefs.push(filename);
+            }
+            break;
+        }
+      } else if (currentKey === 'content' && line) {
+        contentLines.push(line);
+      }
+    }
+
+    if (!dateStr) {
+      warnings.push(`[${sourceName} #${idx}] 날짜 누락: ${normBlock.slice(0, 60)}`);
+      continue;
+    }
+
+    if (!inferredBirthDate && dayNum) {
+      inferredBirthDate = inferBirthDateFromDay(dateStr, dayNum);
+    }
+
+    const hasMeasurement =
+      weightKg !== undefined || heightCm !== undefined || headCm !== undefined;
+    const contentText = contentLines.join('\n').trim();
+    if (!hasMeasurement && !contentText && blockPhotoIds.length === 0) {
+      continue;
+    }
+
+    const startTime = `${dateStr}T09:00:00`;
+    const importHash = hashString(`diary|${normBlock}`);
+
+    records.push({
+      id: importHash,
+      type: hasMeasurement ? 'growth' : 'other',
+      startTime,
+      weightKg,
+      heightCm,
+      headCm,
+      customLabel: hasMeasurement ? undefined : '육아일기',
+      memo: contentText || undefined,
+      photoIds: blockPhotoIds.length > 0 ? Array.from(new Set(blockPhotoIds)) : undefined,
+      createdAt: startTime,
+      updatedAt: startTime,
+      createdBy,
+      importHash,
+    });
+  }
+
+  return { records, warnings, imageRefs, inferredBirthDate };
+}
+
 export function parseBabytimeText(
   text: string,
   sourceName = 'import',
   createdBy = 'babytime_import'
 ): ParseTextResult {
   const clean = text.replace(/^\uFEFF/, '');
+  if (isDiaryFormat(clean)) {
+    return parseBabytimeDiaryText(clean, sourceName, createdBy);
+  }
   const rawBlocks = clean
     .split(/={5,}/)
     .map((b) => b.trim())
@@ -338,10 +476,14 @@ export async function parseBabytimeInputs(
   const photoMap = new Map<string, PhotoAsset>();
   const warnings: string[] = [];
   let babyPhotoDataUrl: string | undefined;
+  let inferredBirthDate: string | undefined;
   let totalBlocks = 0;
 
   for (const input of inputs) {
     const lower = input.name.toLowerCase();
+    const baseName = lower.split('/').pop() || lower;
+    if (baseName === 'notice.txt') continue;
+
     const buf = input instanceof File ? await input.arrayBuffer() : input.buffer;
 
     if (lower.endsWith('.zip')) {
@@ -371,39 +513,54 @@ export async function parseBabytimeInputs(
         }
       }
 
-      // Prefer _asc.txt inside zip; fallback to _desc.txt
-      const ascEntry =
-        entries.find((e) => !e.dir && e.name.toLowerCase().endsWith('_asc.txt')) ||
-        entries.find((e) => !e.dir && e.name.toLowerCase().endsWith('.txt'));
+      // Parse all *_asc.txt entries (or fallback to non-notice .txt entries)
+      const ascEntries = entries.filter(
+        (e) => !e.dir && e.name.toLowerCase().endsWith('_asc.txt')
+      );
+      const txtEntries =
+        ascEntries.length > 0
+          ? ascEntries
+          : entries.filter((e) => {
+              if (e.dir) return false;
+              const en = e.name.toLowerCase();
+              const eb = en.split('/').pop() || en;
+              return en.endsWith('.txt') && eb !== 'notice.txt' && !en.endsWith('_desc.txt');
+            });
 
-      if (ascEntry) {
-        const text = await ascEntry.async('string');
-        const res = parseBabytimeText(text, `${input.name}/${ascEntry.name}`, createdBy);
+      for (const te of txtEntries) {
+        const text = await te.async('string');
+        const res = parseBabytimeText(text, `${input.name}/${te.name}`, createdBy);
         totalBlocks += res.records.length;
         warnings.push(...res.warnings);
+        if (!inferredBirthDate && res.inferredBirthDate) {
+          inferredBirthDate = res.inferredBirthDate;
+        }
         for (const r of res.records) {
           if (r.importHash && !byHash.has(r.importHash)) {
             byHash.set(r.importHash, r);
           }
         }
-      } else {
-        // Recursive nested zips (e.g., Gmail.zip)
-        const nestedZips = entries.filter((e) => !e.dir && e.name.toLowerCase().endsWith('.zip'));
-        if (nestedZips.length > 0) {
-          const nestedInputs: BinaryInputFile[] = [];
-          for (const nz of nestedZips) {
-            nestedInputs.push({ name: nz.name, buffer: await nz.async('arraybuffer') });
-          }
-          const sub = await parseBabytimeInputs(nestedInputs, createdBy);
-          totalBlocks += sub.totalBlocks;
-          warnings.push(...sub.warnings);
-          if (!babyPhotoDataUrl && sub.babyPhotoDataUrl) babyPhotoDataUrl = sub.babyPhotoDataUrl;
-          for (const p of sub.photos) {
-            if (!photoMap.has(p.id)) photoMap.set(p.id, p);
-          }
-          for (const r of sub.records) {
-            if (r.importHash && !byHash.has(r.importHash)) byHash.set(r.importHash, r);
-          }
+      }
+
+      // Always recurse into nested zips too (e.g., growth.zip, Gmail.zip containing both loose txt + nested zips)
+      const nestedZips = entries.filter((e) => !e.dir && e.name.toLowerCase().endsWith('.zip'));
+      if (nestedZips.length > 0) {
+        const nestedInputs: BinaryInputFile[] = [];
+        for (const nz of nestedZips) {
+          nestedInputs.push({ name: nz.name, buffer: await nz.async('arraybuffer') });
+        }
+        const sub = await parseBabytimeInputs(nestedInputs, createdBy);
+        totalBlocks += sub.totalBlocks;
+        warnings.push(...sub.warnings);
+        if (!babyPhotoDataUrl && sub.babyPhotoDataUrl) babyPhotoDataUrl = sub.babyPhotoDataUrl;
+        if (!inferredBirthDate && sub.inferredBirthDate) {
+          inferredBirthDate = sub.inferredBirthDate;
+        }
+        for (const p of sub.photos) {
+          if (!photoMap.has(p.id)) photoMap.set(p.id, p);
+        }
+        for (const r of sub.records) {
+          if (r.importHash && !byHash.has(r.importHash)) byHash.set(r.importHash, r);
         }
       }
     } else if (lower.endsWith('.txt')) {
@@ -411,6 +568,9 @@ export async function parseBabytimeInputs(
       const res = parseBabytimeText(text, input.name, createdBy);
       totalBlocks += res.records.length;
       warnings.push(...res.warnings);
+      if (!inferredBirthDate && res.inferredBirthDate) {
+        inferredBirthDate = res.inferredBirthDate;
+      }
       for (const r of res.records) {
         if (r.importHash && !byHash.has(r.importHash)) {
           byHash.set(r.importHash, r);
@@ -427,6 +587,7 @@ export async function parseBabytimeInputs(
     records,
     photos: Array.from(photoMap.values()),
     babyPhotoDataUrl,
+    inferredBirthDate,
     warnings,
     totalBlocks,
     deduplicatedCount: records.length,

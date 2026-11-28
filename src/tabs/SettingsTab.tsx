@@ -189,14 +189,20 @@ export function SettingsTab({
       if (parsed.photos.length > 0) {
         await db.photos.bulkPut(parsed.photos);
       }
-      if (parsed.babyPhotoDataUrl) {
-        await saveProfile({ ...profile, photoDataUrl: parsed.babyPhotoDataUrl });
+      if (parsed.babyPhotoDataUrl || (parsed.inferredBirthDate && !profile.birthDate)) {
+        await saveProfile({
+          ...profile,
+          ...(parsed.babyPhotoDataUrl ? { photoDataUrl: parsed.babyPhotoDataUrl } : {}),
+          ...(parsed.inferredBirthDate && !profile.birthDate
+            ? { birthDate: parsed.inferredBirthDate }
+            : {}),
+        });
       }
       const { inserted, skipped } = await bulkUpsertImportedRecords(parsed.records);
       setImportStatus(
         `완료! 신규 ${inserted.toLocaleString()}건 등록 (중복 ${skipped.toLocaleString()}건 자동 제외${
           parsed.photos.length ? `, 사진 ${parsed.photos.length}장` : ''
-        })`
+        }${parsed.inferredBirthDate && !profile.birthDate ? `, 생년월일 ${parsed.inferredBirthDate} 자동 설정` : ''})`
       );
     } catch (err) {
       setImportStatus(`불러오기 실패: ${err instanceof Error ? err.message : String(err)}`);
@@ -303,7 +309,7 @@ export function SettingsTab({
 
         <label className="block border-2 border-dashed border-[var(--border-subtle)] rounded-2xl p-4 text-center cursor-pointer hover:border-[var(--accent-lavender)] transition">
           <div className="text-xs font-semibold">
-            베이비타임 내보내기 파일 선택 (.zip / .txt 다중 선택 가능)
+            베이비타임 파일 선택 (Activity / Diary · 성장 기록 zip / txt 다중 선택)
           </div>
           <div className="text-[11px] text-[var(--text-secondary)] mt-1">
             중복 파일이나 겹치는 날짜는 해시 비교로 자동 제거됩니다

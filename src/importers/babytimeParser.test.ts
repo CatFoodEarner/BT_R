@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import JSZip from 'jszip';
 import { describe, expect, it } from 'vitest';
 import {
   parseBabytimeInputs,
@@ -65,6 +66,65 @@ image: 20260602_1740_sleep_1_0.jpg
     expect(nap.type).toBe('nap');
     expect(nap.memo).toBe('수면 교육');
     expect(nap.photoIds).toEqual(['20260602_1740_sleep_1_0.jpg']);
+  });
+
+  it('parses BabyTime diary/growth format with measurements, multiline content, and nested zips', async () => {
+    const diaryTxt = `
+day: 1
+date: 2026-04-13
+height: 45 (cm)
+weight: 2.56 (kg)
+head: 33 (cm)
+===================
+day: 70
+date: 2026-06-21
+content:
+아침 공복 측정
+weight: 5.41 (kg)
+===================
+day: 90
+date: 2026-07-11
+content:
+첫 뒤집기 성공!
+===================
+`;
+    const parsed = parseBabytimeText(diaryTxt, 'diary_test');
+    expect(parsed.warnings).toHaveLength(0);
+    expect(parsed.inferredBirthDate).toBe('2026-04-13');
+    expect(parsed.records).toHaveLength(3);
+
+    expect(parsed.records[0].type).toBe('growth');
+    expect(parsed.records[0].heightCm).toBe(45);
+    expect(parsed.records[0].weightKg).toBe(2.56);
+    expect(parsed.records[0].headCm).toBe(33);
+
+    expect(parsed.records[1].type).toBe('growth');
+    expect(parsed.records[1].weightKg).toBe(5.41);
+    expect(parsed.records[1].memo).toBe('아침 공복 측정');
+
+    expect(parsed.records[2].type).toBe('other');
+    expect(parsed.records[2].customLabel).toBe('육아일기');
+    expect(parsed.records[2].memo).toBe('첫 뒤집기 성공!');
+
+    // Nested zip + multiple _asc.txt + NOTICE.txt
+    const innerZip = new JSZip();
+    innerZip.file('diary_baby_202607_asc.txt', diaryTxt);
+    innerZip.file('NOTICE.txt', 'HTML 안내');
+    const innerBuf = await innerZip.generateAsync({ type: 'arraybuffer' });
+
+    const outerZip = new JSZip();
+    outerZip.file('NOTICE.txt', 'HTML 안내');
+    outerZip.file(
+      'diary_baby_202608_asc.txt',
+      'day: 111\ndate: 2026-08-01\nheight: 64 (cm)\nweight: 7 (kg)\n===================\n'
+    );
+    outerZip.file('Diary_baby_202607.zip', innerBuf);
+    const outerBuf = await outerZip.generateAsync({ type: 'arraybuffer' });
+
+    const combined = await parseBabytimeInputs([{ name: 'growth.zip', buffer: outerBuf }]);
+    expect(combined.warnings).toHaveLength(0);
+    expect(combined.deduplicatedCount).toBe(4);
+    expect(combined.inferredBirthDate).toBe('2026-04-13');
   });
 });
 

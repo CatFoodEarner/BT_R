@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { Plus, Ruler } from 'lucide-react';
+import { Plus, Ruler, Upload } from 'lucide-react';
 import {
   CartesianGrid,
   ComposedChart,
@@ -15,7 +15,8 @@ import {
   estimatePercentile,
   type GrowthMetric,
 } from '../data/growthStandards';
-import { saveProfile } from '../db/database';
+import { bulkUpsertImportedRecords, db, saveProfile } from '../db/database';
+import { parseBabytimeInputs } from '../importers/babytimeParser';
 import type { BabyGender, BabyProfile, BabyRecord } from '../types/baby';
 import { activeRecords } from '../utils/stats';
 
@@ -43,6 +44,7 @@ export function GrowthChartCard({
 }: Props) {
   const [metric, setMetric] = useState<GrowthMetric>('weight');
   const [maxMonth, setMaxMonth] = useState<12 | 24>(12);
+  const [importMsg, setImportMsg] = useState('');
 
   const gender: BabyGender = profile.gender ?? 'boy';
 
@@ -88,13 +90,35 @@ export function GrowthChartCard({
     await saveProfile({ ...profile, gender: next });
   };
 
+  const handleImportGrowthFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setImportMsg('성장 기록 불러오는 중...');
+    try {
+      const parsed = await parseBabytimeInputs(Array.from(fileList));
+      if (parsed.photos.length > 0) await db.photos.bulkPut(parsed.photos);
+      if (parsed.inferredBirthDate && !profile.birthDate) {
+        await saveProfile({ ...profile, birthDate: parsed.inferredBirthDate });
+      }
+      const { inserted, skipped } = await bulkUpsertImportedRecords(parsed.records);
+      setImportMsg(
+        `불러오기 완료: 신규 ${inserted}건 (중복 ${skipped}건 제외${
+          parsed.inferredBirthDate && !profile.birthDate
+            ? `, 생일 ${parsed.inferredBirthDate} 자동 반영`
+            : ''
+        })`
+      );
+    } catch (err) {
+      setImportMsg(`불러오기 실패: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   const info = METRIC_INFO[metric];
 
   return (
     <div className="space-y-3.5">
       {/* Header + Gender + Add button */}
       <div className="app-card rounded-2xl p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div>
             <h2 className="font-bold text-sm flex items-center gap-1.5">
               <Ruler size={16} className="text-[var(--accent-primary)]" /> WHO · 질병관리청 표준 성장곡선
@@ -103,15 +127,32 @@ export function GrowthChartCard({
               P3 · P50(평균) · P97 표준 백분위와 우리 아기 기록 비교
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onAddGrowth}
-            className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-white text-xs font-bold shadow-sm shrink-0"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
-          >
-            <Plus size={14} /> 성장 기록
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            <label className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl app-subtle text-xs font-bold cursor-pointer hover:brightness-95">
+              <Upload size={13} /> 파일 불러오기
+              <input
+                type="file"
+                multiple
+                accept=".zip,.txt"
+                onChange={(e) => handleImportGrowthFiles(e.target.files)}
+                className="hidden"
+              />
+            </label>
+            <button
+              type="button"
+              onClick={onAddGrowth}
+              className="flex items-center gap-1 px-3 py-1.5 rounded-xl text-white text-xs font-bold shadow-sm"
+              style={{ backgroundColor: 'var(--accent-primary)' }}
+            >
+              <Plus size={14} /> 성장 기록
+            </button>
+          </div>
         </div>
+        {importMsg && (
+          <div className="text-xs px-3 py-2 rounded-xl app-subtle font-medium text-[var(--accent-primary)]">
+            {importMsg}
+          </div>
+        )}
 
         {/* Gender + Range controls */}
         <div className="flex items-center justify-between gap-2 flex-wrap">

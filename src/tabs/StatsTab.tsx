@@ -161,7 +161,13 @@ export function StatsTab({ profile, records, onAddGrowth, onEditRecord }: Props)
       </div>
 
       {/* 24h Pattern Chart */}
-      <PatternChart24h records={active} anchorDate={anchorDate} days={Math.min(rangeDays, 14)} />
+      <PatternChart24h
+        records={active}
+        anchorDate={anchorDate}
+        days={Math.min(rangeDays, 14)}
+        customSlotLabel={profile.customSlotLabel}
+        onSelectRecord={onEditRecord}
+      />
 
       {/* Feeding Volume Chart */}
       <div className="app-card rounded-2xl p-4 space-y-2">

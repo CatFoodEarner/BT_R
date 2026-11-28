@@ -27,7 +27,7 @@ import {
   decodeShareCode,
   encodeShareCode,
 } from '../sync/syncEngine';
-import type { BabyProfile, BabyRecord, SyncConfig } from '../types/baby';
+import type { BabyGender, BabyProfile, BabyRecord, SyncConfig } from '../types/baby';
 
 interface Props {
   profile: BabyProfile;
@@ -63,6 +63,7 @@ export function SettingsTab({
 }: Props) {
   const [babyName, setBabyName] = useState(profile.name);
   const [birthDate, setBirthDate] = useState(profile.birthDate ?? '');
+  const [gender, setGender] = useState<BabyGender>(profile.gender ?? 'boy');
   const [customSlotLabel, setCustomSlotLabel] = useState(profile.customSlotLabel || '안약');
 
   const [clientId, setClientId] = useState(syncConfig.clientId);
@@ -81,6 +82,7 @@ export function SettingsTab({
   useEffect(() => {
     setBabyName(profile.name);
     setBirthDate(profile.birthDate ?? '');
+    setGender(profile.gender ?? 'boy');
     setCustomSlotLabel(profile.customSlotLabel || '안약');
   }, [profile]);
 
@@ -107,6 +109,7 @@ export function SettingsTab({
       ...profile,
       name: babyName.trim() || '우리 아기',
       birthDate,
+      gender,
       customSlotLabel: customSlotLabel.trim() || '안약',
     });
   };
@@ -472,7 +475,7 @@ export function SettingsTab({
       {/* 3. Baby Profile & App Preferences */}
       <form onSubmit={handleSaveProfile} className="app-card rounded-2xl p-4 space-y-3">
         <h2 className="font-bold text-sm">아기 프로필 및 화면 설정</h2>
-        <div className="grid grid-cols-3 gap-2">
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
           <label className="space-y-1">
             <span className="text-[11px] text-[var(--text-secondary)]">아기 이름</span>
             <input
@@ -490,6 +493,17 @@ export function SettingsTab({
               onChange={(e) => setBirthDate(e.target.value)}
               className="w-full px-2 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
             />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--text-secondary)]">성별 (성장곡선)</span>
+            <select
+              value={gender}
+              onChange={(e) => setGender(e.target.value as BabyGender)}
+              className="w-full px-2.5 py-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-card)] text-xs"
+            >
+              <option value="boy">남아</option>
+              <option value="girl">여아</option>
+            </select>
           </label>
           <label className="space-y-1">
             <span className="text-[11px] text-[var(--text-secondary)]">사용자정의 버튼</span>

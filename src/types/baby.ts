@@ -99,10 +99,13 @@ export interface ScheduleItem {
   deletedAt?: string;
 }
 
+export type BabyGender = 'boy' | 'girl';
+
 export interface BabyProfile {
   id: string; // 'default'
   name: string;
   birthDate?: string; // YYYY-MM-DD
+  gender?: BabyGender;
   photoDataUrl?: string;
   customSlotLabel: string; // e.g. '안약'
   updatedAt: string;

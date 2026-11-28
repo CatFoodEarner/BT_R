@@ -10,15 +10,20 @@ import {
   XAxis,
   YAxis,
 } from 'recharts';
+import { GrowthChartCard } from '../components/GrowthChartCard';
 import { PatternChart24h } from '../components/PatternChart24h';
-import type { BabyRecord } from '../types/baby';
+import type { BabyProfile, BabyRecord } from '../types/baby';
 import { activeRecords, computeDailySummaries, formatDurationKorean } from '../utils/stats';
 
 interface Props {
+  profile: BabyProfile;
   records: BabyRecord[];
+  onAddGrowth: () => void;
+  onEditRecord: (rec: BabyRecord) => void;
 }
 
-export function StatsTab({ records }: Props) {
+export function StatsTab({ profile, records, onAddGrowth, onEditRecord }: Props) {
+  const [subTab, setSubTab] = useState<'pattern' | 'growth'>('pattern');
   const [rangeDays, setRangeDays] = useState<7 | 14 | 30>(14);
 
   const active = useMemo(
@@ -72,6 +77,39 @@ export function StatsTab({ records }: Props) {
 
   return (
     <div className="space-y-4 pb-4">
+      {/* Sub-tab switch */}
+      <div className="grid grid-cols-2 gap-1.5 p-1 rounded-2xl app-card">
+        <button
+          type="button"
+          onClick={() => setSubTab('pattern')}
+          className={`py-2 rounded-xl text-xs font-bold transition ${
+            subTab === 'pattern' ? 'text-white shadow-sm' : 'text-[var(--text-secondary)]'
+          }`}
+          style={subTab === 'pattern' ? { backgroundColor: 'var(--accent-primary)' } : undefined}
+        >
+          수유 · 수면 패턴
+        </button>
+        <button
+          type="button"
+          onClick={() => setSubTab('growth')}
+          className={`py-2 rounded-xl text-xs font-bold transition ${
+            subTab === 'growth' ? 'text-white shadow-sm' : 'text-[var(--text-secondary)]'
+          }`}
+          style={subTab === 'growth' ? { backgroundColor: 'var(--accent-primary)' } : undefined}
+        >
+          성장곡선 (WHO 표준)
+        </button>
+      </div>
+
+      {subTab === 'growth' ? (
+        <GrowthChartCard
+          profile={profile}
+          records={records}
+          onAddGrowth={onAddGrowth}
+          onEditRecord={onEditRecord}
+        />
+      ) : (
+        <>
       {/* Range selector */}
       <div className="flex items-center justify-between">
         <div className="text-xs text-[var(--text-secondary)]">
@@ -178,6 +216,8 @@ export function StatsTab({ records }: Props) {
           </ResponsiveContainer>
         </div>
       </div>
+        </>
+      )}
     </div>
   );
 }

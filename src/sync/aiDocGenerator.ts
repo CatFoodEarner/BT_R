@@ -1,5 +1,6 @@
 import { format, parseISO, subDays } from 'date-fns';
 import { ko } from 'date-fns/locale';
+import { calculateAgeMonths, estimatePercentile } from '../data/growthStandards';
 import {
   type BabyProfile,
   type BabyRecord,
@@ -158,7 +159,27 @@ export function buildAiSummaryHtml(
     {
       label: '마지막 성장 기록',
       rec: latest.latestGrowth,
-      extra: latest.latestGrowth ? describeRecordShort(latest.latestGrowth) : undefined,
+      extra: latest.latestGrowth
+        ? (() => {
+            const g = latest.latestGrowth;
+            const ageM = calculateAgeMonths(profile.birthDate, g.startTime);
+            const gender = profile.gender ?? 'boy';
+            const parts: string[] = [];
+            if (g.weightKg) {
+              const p = ageM !== null ? estimatePercentile('weight', gender, ageM, g.weightKg)?.percentile : undefined;
+              parts.push(`몸무게 ${g.weightKg}kg${p ? `(WHO ${p}백분위)` : ''}`);
+            }
+            if (g.heightCm) {
+              const p = ageM !== null ? estimatePercentile('height', gender, ageM, g.heightCm)?.percentile : undefined;
+              parts.push(`키 ${g.heightCm}cm${p ? `(WHO ${p}백분위)` : ''}`);
+            }
+            if (g.headCm) {
+              const p = ageM !== null ? estimatePercentile('head', gender, ageM, g.headCm)?.percentile : undefined;
+              parts.push(`머리둘레 ${g.headCm}cm${p ? `(WHO ${p}백분위)` : ''}`);
+            }
+            return parts.join(' / ') || describeRecordShort(g);
+          })()
+        : undefined,
     },
     {
       label: '마지막 기타 기록',

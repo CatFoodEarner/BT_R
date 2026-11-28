@@ -241,7 +241,14 @@ export function App() {
             onEditRecord={openEditRecord}
           />
         )}
-        {tab === 'stats' && <StatsTab records={records} />}
+        {tab === 'stats' && (
+          <StatsTab
+            profile={profile}
+            records={records}
+            onAddGrowth={() => openQuickAdd('growth')}
+            onEditRecord={openEditRecord}
+          />
+        )}
         {tab === 'schedule' && (
           <ScheduleAiTab
             profile={profile}

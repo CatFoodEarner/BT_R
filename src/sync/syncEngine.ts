@@ -127,11 +127,23 @@ function blobToDataUrl(blob: Blob): Promise<string> {
 }
 
 export async function connectAndEnsureFolder(
-  interactive = true
+  interactive = true,
+  forceConsent = false
 ): Promise<{ token: string; config: SyncConfig }> {
   const cfg = await getSyncConfig();
-  const token = await requestGoogleAccessToken(cfg.clientId, interactive);
-  const user = await fetchGoogleUserInfo(token);
+  const token = await requestGoogleAccessToken(cfg.clientId, {
+    interactive,
+    forceConsent,
+    loginHint: cfg.userEmail,
+  });
+
+  let userEmail = cfg.userEmail;
+  let userDisplayName = cfg.caregiverName;
+  if (!userEmail || forceConsent) {
+    const user = await fetchGoogleUserInfo(token);
+    userEmail = user.email;
+    userDisplayName = cfg.caregiverName || user.name || '양육자';
+  }
 
   let folderId = cfg.folderId;
   let folderName = cfg.folderName || 'Agisigan';
@@ -145,8 +157,8 @@ export async function connectAndEnsureFolder(
     ...cfg,
     folderId,
     folderName,
-    userEmail: user.email,
-    caregiverName: cfg.caregiverName || user.name || '양육자',
+    userEmail,
+    caregiverName: userDisplayName || '양육자',
   };
   await saveSyncConfig(nextCfg);
   return { token, config: nextCfg };
@@ -155,8 +167,12 @@ export async function connectAndEnsureFolder(
 export async function syncWithDrive(opts?: {
   interactive?: boolean;
   forceAiDoc?: boolean;
+  forceConsent?: boolean;
 }): Promise<SyncProgressResult> {
-  const { token, config } = await connectAndEnsureFolder(opts?.interactive ?? false);
+  const { token, config } = await connectAndEnsureFolder(
+    opts?.interactive ?? false,
+    opts?.forceConsent ?? false
+  );
   const rootFiles = await listFilesInFolder(token, config.folderId);
 
   // Ensure sync/ and photos/ subfolders

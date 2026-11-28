@@ -96,7 +96,7 @@ export function App() {
 
     setIsSyncing(true);
     try {
-      const res = await syncWithDrive({ interactive, forceAiDoc });
+      const res = await syncWithDrive({ interactive, forceAiDoc, forceConsent: false });
       setSyncMessage(
         `동기화 완료 (${res.pushedMonths.length ? `${res.pushedMonths.length}개월 전송` : '최신 상태'})`
       );

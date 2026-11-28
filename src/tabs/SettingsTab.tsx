@@ -134,7 +134,7 @@ export function SettingsTab({
   const handleConnectGoogle = async () => {
     await handleSaveSyncSettings();
     try {
-      await connectAndEnsureFolder(true);
+      await connectAndEnsureFolder(true, true);
       await onConfigUpdated();
       await onManualSync();
     } catch (err) {

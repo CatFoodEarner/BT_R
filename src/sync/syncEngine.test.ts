@@ -4,7 +4,12 @@ import { describe, expect, it } from 'vitest';
 import { parseBabytimeInputs } from '../importers/babytimeParser';
 import type { BabyProfile, BabyRecord, ScheduleItem } from '../types/baby';
 import { computePredictions } from '../utils/predictions';
-import { buildAiSummaryHtml, buildDailyStatsCsv } from './aiDocGenerator';
+import {
+  buildAiQuickSnapshotHtml,
+  buildAiSummaryHtml,
+  buildDailyStatsCsv,
+} from './aiDocGenerator';
+import { buildCalendarPlan } from './calendarSync';
 import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
 
 function makeRec(overrides: Partial<BabyRecord>): BabyRecord {
@@ -60,11 +65,13 @@ describe('Share code roundtrip', () => {
       clientId: '12345.apps.googleusercontent.com',
       folderId: 'folder_abc',
       folderName: 'Agisigan',
+      calendarId: 'cal_xyz',
     });
     const decoded = decodeShareCode(code);
     expect(decoded?.clientId).toBe('12345.apps.googleusercontent.com');
     expect(decoded?.folderId).toBe('folder_abc');
     expect(decoded?.folderName).toBe('Agisigan');
+    expect(decoded?.calendarId).toBe('cal_xyz');
   });
 });
 
@@ -114,6 +121,32 @@ describe('AI Doc & CSV generator', () => {
     const csv = buildDailyStatsCsv(syntheticRecords);
     expect(csv.startsWith('\uFEFF날짜,분유(ml)')).toBe(true);
     expect(csv).toContain('2026-11-28');
+
+    const quickHtml = buildAiQuickSnapshotHtml(
+      profile,
+      syntheticRecords,
+      schedules,
+      predictions,
+      now
+    );
+    expect(quickHtml).toContain('아기시간 지금현황');
+    expect(quickHtml).toContain('마지막 목욕');
+    expect(quickHtml.length).toBeLessThan(4000);
+
+    const calEvents = buildCalendarPlan(
+      profile,
+      syntheticRecords,
+      schedules,
+      predictions,
+      now
+    );
+    expect(calEvents.some((e) => e.agisiganKey === 'today_snapshot')).toBe(true);
+    expect(calEvents.some((e) => e.agisiganKey === 'rec_b1' && e.summary.includes('목욕'))).toBe(
+      true
+    );
+    expect(
+      calEvents.some((e) => e.agisiganKey === 'sched_s1' && e.summary.includes('목욕하기'))
+    ).toBe(true);
   });
 
   const parentDir = path.resolve(__dirname, '..', '..', '..');

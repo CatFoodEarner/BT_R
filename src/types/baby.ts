@@ -134,7 +134,13 @@ export interface SyncConfig {
   lastSyncAt?: string;
   lastAiDocSyncAt?: string;
   aiDocId?: string;
+  aiQuickDocId?: string;
   aiSheetId?: string;
+  calendarSyncEnabled?: boolean;
+  calendarId?: string;
+  calendarName?: string;
+  lastCalendarSyncAt?: string;
+  calendarSyncError?: string;
   geminiApiKey?: string;
 }
 

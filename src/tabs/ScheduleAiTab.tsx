@@ -58,10 +58,16 @@ export function ScheduleAiTab({
   const activeSchedules = schedules.filter((s) => !s.deletedAt);
 
   const geminiPrompts = [
-    `@${'Google Drive'} [${profile.name}] 육아 현황 및 최근 기록 문서를 참고해서 마지막으로 목욕한 게 언제인지 알려줘.`,
-    `@${'Google Drive'} [${profile.name}] 육아 현황 및 최근 기록 문서 기준으로 오늘 수유량과 수면 패턴 요약하고 다음 일정을 알려줘.`,
-    `@${'Google Drive'} [${profile.name}] 일별 육아 통계 시트와 현황 문서를 보고 최근 이유식 반응과 배변 패턴을 분석해줘.`,
+    'OK Google, 오늘 아기시간 일정 읽어줘',
+    '제미나이, 캘린더에서 마지막 목욕이 언제였는지 알려줘',
+    `@${'Google Drive'} [${profile.name}] 아기시간 지금현황 문서만 보고 마지막 목욕과 다음 수유 시간만 2문장으로 답해줘.`,
+    `@${'Google Drive'} [${profile.name}] 육아 상세기록 (최근14일) 기준으로 수유량과 낮잠 패턴 변화를 분석해줘.`,
   ];
+
+  const gemInstruction = `너는 아기 "${profile.name}" 전용 육아 비서다.
+질문을 받으면 다음 우선순위로 가장 빠르게 답하라:
+1. "마지막 ~", "오늘 현황", "다음 일정" 질문 → Google Calendar의 [아기시간] 캘린더 또는 Google Drive의 "[${profile.name}] 아기시간 지금현황" 문서만 먼저 읽고 1~2문장으로 바로 답하라. (긴 상세기록 문서는 열지 말라)
+2. "최근 2주 패턴/변화/분석" 질문일 때만 "[${profile.name}] 육아 상세기록 (최근14일)" 또는 "[${profile.name}] 일별 육아 통계 (AI용)" 시트를 참고하라.`;
 
   const handleAddSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -206,9 +212,9 @@ export function ScheduleAiTab({
       <div className="app-card rounded-2xl p-4 space-y-3 border-[var(--accent-lavender)]">
         <div className="flex items-start justify-between gap-2">
           <div>
-            <h2 className="font-bold text-sm">Gemini 앱 (@Google Drive) 연동 현황</h2>
+            <h2 className="font-bold text-sm">OK Google · Gemini 라이브 · 빠른 AI 연동</h2>
             <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              구글 드라이브의 <b>[{profile.name}] 육아 현황 및 최근 기록 (AI용)</b> 문서가 동기화 때마다 자동 갱신됩니다.
+              전용 <b>Google Calendar(아기시간)</b>와 초경량 <b>지금현황</b> 문서로 대기 없이 바로 조회할 수 있어요.
             </p>
           </div>
           <button
@@ -219,36 +225,96 @@ export function ScheduleAiTab({
             style={{ backgroundColor: 'var(--accent-primary)' }}
           >
             <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
-            AI 문서 갱신
+            지금 갱신
           </button>
         </div>
 
-        {syncConfig.aiDocId ? (
-          <div className="flex items-center justify-between text-xs app-subtle rounded-xl px-3 py-2">
-            <span>
-              최종 갱신:{' '}
-              {syncConfig.lastAiDocSyncAt
-                ? formatElapsedKorean(syncConfig.lastAiDocSyncAt)
-                : '방금'}
+        {/* Dedicated Calendar Status */}
+        <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-bold">
+              1) Google Calendar (OK Google / Gemini 라이브용)
             </span>
-            <a
-              href={`https://docs.google.com/document/d/${syncConfig.aiDocId}/edit`}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1 font-bold text-[var(--accent-primary)] hover:underline"
-            >
-              Google Docs 열기 <ExternalLink size={12} />
-            </a>
+            {syncConfig.calendarId && (
+              <a
+                href="https://calendar.google.com/"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1 font-bold text-[var(--accent-primary)] hover:underline shrink-0"
+              >
+                캘린더 열기 <ExternalLink size={12} />
+              </a>
+            )}
+          </div>
+          {syncConfig.calendarSyncError ? (
+            <p className="text-[11px] text-amber-700 dark:text-amber-300">
+              {syncConfig.calendarSyncError}
+            </p>
+          ) : syncConfig.lastCalendarSyncAt ? (
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              [{syncConfig.calendarName || '아기시간'}] 캘린더 동기화됨 ·{' '}
+              {formatElapsedKorean(syncConfig.lastCalendarSyncAt)}
+            </p>
+          ) : (
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              설정 탭에서 Google 로그인하면 전용 「아기시간」 캘린더가 자동 생성·갱신됩니다.
+            </p>
+          )}
+        </div>
+
+        {/* 2-Tier Drive Docs Status */}
+        {syncConfig.aiQuickDocId || syncConfig.aiDocId ? (
+          <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs">
+            <div className="flex items-center justify-between">
+              <span className="font-bold">2) 초경량 · 상세 Drive AI 문서</span>
+              <span className="text-[11px] text-[var(--text-secondary)]">
+                {syncConfig.lastAiDocSyncAt
+                  ? formatElapsedKorean(syncConfig.lastAiDocSyncAt)
+                  : '방금'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {syncConfig.aiQuickDocId && (
+                <a
+                  href={`https://docs.google.com/document/d/${syncConfig.aiQuickDocId}/edit`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg app-card border border-[var(--border-subtle)] font-bold text-[var(--accent-primary)] hover:underline"
+                >
+                  ⚡ 지금현황 (초경량) <ExternalLink size={11} />
+                </a>
+              )}
+              {syncConfig.aiDocId && (
+                <a
+                  href={`https://docs.google.com/document/d/${syncConfig.aiDocId}/edit`}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg app-card border border-[var(--border-subtle)] font-semibold text-[var(--text-secondary)] hover:underline"
+                >
+                  상세기록 (14일) <ExternalLink size={11} />
+                </a>
+              )}
+            </div>
           </div>
         ) : (
           <div className="text-xs app-subtle rounded-xl px-3 py-2 text-[var(--text-secondary)]">
-            설정 탭에서 Google Drive를 연결하면 Gemini 앱에서 바로 질의할 수 있는 문서가 생성됩니다.
+            설정 탭에서 Google을 연결하면 초경량 지금현황 문서와 캘린더가 자동 생성됩니다.
           </div>
         )}
 
         <div className="space-y-1.5">
-          <div className="text-[11px] font-bold text-[var(--text-secondary)]">
-            Gemini 앱 추천 질문 (탭하여 복사)
+          <div className="flex items-center justify-between">
+            <span className="text-[11px] font-bold text-[var(--text-secondary)]">
+              빠른 음성 / 질문 예시 (탭하여 복사)
+            </span>
+            <button
+              type="button"
+              onClick={() => handleCopyPrompt(gemInstruction)}
+              className="text-[11px] font-bold text-[var(--accent-primary)] hover:underline flex items-center gap-1"
+            >
+              <Copy size={11} />
+              {copiedPrompt === gemInstruction ? '지침 복사됨!' : 'Gemini Gem 맞춤 지침 복사'}
+            </button>
           </div>
           {geminiPrompts.map((p) => (
             <button

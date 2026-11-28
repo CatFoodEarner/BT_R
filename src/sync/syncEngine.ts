@@ -10,7 +10,12 @@ import {
 } from '../db/database';
 import type { BabyProfile, BabyRecord, LiveTimer, ScheduleItem, SyncConfig } from '../types/baby';
 import { computePredictions } from '../utils/predictions';
-import { buildAiSummaryHtml, buildDailyStatsCsv } from './aiDocGenerator';
+import {
+  buildAiQuickSnapshotHtml,
+  buildAiSummaryHtml,
+  buildDailyStatsCsv,
+} from './aiDocGenerator';
+import { syncAgisiganCalendar } from './calendarSync';
 import {
   downloadFileBlob,
   downloadFileText,
@@ -22,7 +27,11 @@ import {
   upsertJsonFile,
   type DriveFileMeta,
 } from './driveApi';
-import { fetchGoogleUserInfo, requestGoogleAccessToken } from './googleAuth';
+import {
+  fetchGoogleUserInfo,
+  hasGrantedCalendarScope,
+  requestGoogleAccessToken,
+} from './googleAuth';
 
 export function mergeRecordsLWW(local: BabyRecord[], incoming: BabyRecord[]): BabyRecord[] {
   const map = new Map<string, BabyRecord>();
@@ -64,6 +73,7 @@ export interface ShareCodePayload {
   clientId: string;
   folderId: string;
   folderName: string;
+  calendarId?: string;
 }
 
 export function encodeShareCode(payload: ShareCodePayload): string {
@@ -81,6 +91,7 @@ export function decodeShareCode(code: string): ShareCodePayload | null {
         clientId: parsed.clientId,
         folderId: parsed.folderId,
         folderName: parsed.folderName || 'Agisigan',
+        calendarId: parsed.calendarId,
       };
     }
     return null;
@@ -371,10 +382,11 @@ export async function syncWithDrive(opts?: {
     }
   }
 
-  // 7. Update Gemini-readable Google Doc & Google Sheet when records/schedules changed or forced
+  // 7. Update Gemini-readable Google Docs (Quick + Detailed) & Google Sheet
   let aiDocUpdated = false;
   let aiDocLink: string | undefined;
   let aiDocId = config.aiDocId;
+  let aiQuickDocId = config.aiQuickDocId;
   let aiSheetId = config.aiSheetId;
 
   const shouldUpdateAi =
@@ -382,15 +394,27 @@ export async function syncWithDrive(opts?: {
     pushedMonths.length > 0 ||
     incomingRecords.length > 0 ||
     dirtySchedules ||
-    !aiDocId;
+    !aiDocId ||
+    !aiQuickDocId;
+
+  const predictions = computePredictions(mergedAll);
 
   if (shouldUpdateAi) {
-    const docName = `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`;
+    const quickDocName = `[${profile.name}] 아기시간 지금현황`;
+    const docName = `[${profile.name}] 육아 상세기록 (최근14일)`;
     const sheetName = `[${profile.name}] 일별 육아 통계 (AI용)`;
+
+    const existingQuickDoc =
+      rootFiles.find((f) => f.id === aiQuickDocId) ||
+      rootFiles.find(
+        (f) => f.name === quickDocName && f.mimeType === 'application/vnd.google-apps.document'
+      );
     const existingDoc =
       rootFiles.find((f) => f.id === aiDocId) ||
       rootFiles.find(
-        (f) => f.name === docName && f.mimeType === 'application/vnd.google-apps.document'
+        (f) =>
+          (f.name === docName || f.name === `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`) &&
+          f.mimeType === 'application/vnd.google-apps.document'
       );
     const existingSheet =
       rootFiles.find((f) => f.id === aiSheetId) ||
@@ -398,7 +422,16 @@ export async function syncWithDrive(opts?: {
         (f) => f.name === sheetName && f.mimeType === 'application/vnd.google-apps.spreadsheet'
       );
 
-    const predictions = computePredictions(mergedAll);
+    const quickHtml = buildAiQuickSnapshotHtml(profile, mergedAll, mergedScheds, predictions);
+    const quickRes = await upsertGoogleDocFromHtml(
+      token,
+      config.folderId,
+      quickDocName,
+      quickHtml,
+      existingQuickDoc?.id
+    );
+    aiQuickDocId = quickRes.id;
+
     const html = buildAiSummaryHtml(profile, mergedAll, mergedScheds, predictions);
     const docRes = await upsertGoogleDocFromHtml(
       token,
@@ -422,12 +455,43 @@ export async function syncWithDrive(opts?: {
     aiDocUpdated = true;
   }
 
+  // 8. Sync dedicated Google Calendar for instant OK Google / Gemini Live queries
+  let calendarId = config.calendarId;
+  let lastCalendarSyncAt = config.lastCalendarSyncAt;
+  let calendarSyncError: string | undefined;
+
+  if (config.calendarSyncEnabled !== false && shouldUpdateAi) {
+    if (hasGrantedCalendarScope()) {
+      try {
+        const calRes = await syncAgisiganCalendar(
+          token,
+          config,
+          profile,
+          mergedAll,
+          mergedScheds,
+          predictions
+        );
+        calendarId = calRes.calendarId;
+        lastCalendarSyncAt = new Date().toISOString();
+      } catch (err) {
+        calendarSyncError = err instanceof Error ? err.message : String(err);
+      }
+    } else {
+      calendarSyncError =
+        'Google 로그인 동의 화면에서 Google Calendar 권한 체크박스를 선택해 주시면 OK Google/제미나이 라이브 연동이 활성화됩니다.';
+    }
+  }
+
   const syncedAt = new Date().toISOString();
   await setMeta('remoteFileModifiedTimes', nextRemoteTimes);
   await saveSyncConfig({
     ...config,
     aiDocId,
+    aiQuickDocId,
     aiSheetId,
+    calendarId,
+    lastCalendarSyncAt,
+    calendarSyncError,
     lastSyncAt: syncedAt,
     ...(aiDocUpdated ? { lastAiDocSyncAt: syncedAt } : {}),
   });

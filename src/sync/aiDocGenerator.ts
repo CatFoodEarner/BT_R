@@ -336,6 +336,134 @@ ${timelineSections || '<p>최근 14일 내 기록이 없습니다.</p>'}
 </html>`;
 }
 
+/**
+ * Ultra-lightweight (<2KB) Google Doc "[이름] 아기시간 지금현황" so Gemini App
+ * answers quick status questions in 1-2 seconds without reading 14-day history.
+ */
+export function buildAiQuickSnapshotHtml(
+  profile: BabyProfile,
+  records: BabyRecord[],
+  schedules: ScheduleItem[],
+  predictions: ParentingPrediction,
+  now: Date = new Date()
+): string {
+  const active = activeRecords(records).sort((a, b) =>
+    b.startTime.localeCompare(a.startTime)
+  );
+  const latest = getLatestByCategory(active);
+  const daysOld = babyDaysOld(profile.birthDate, now);
+  const dailyMap = computeDailySummaries(active);
+  const todayKey = format(now, 'yyyy-MM-dd');
+  const todayStats = dailyMap.get(todayKey);
+
+  const fmtLine = (label: string, rec?: BabyRecord, extra?: string) => {
+    if (!rec) return `<li><b>${escapeHtml(label)}:</b> 기록 없음</li>`;
+    const when = fmtFullKorean(rec.startTime);
+    const elapsed = formatElapsedKorean(rec.startTime, now);
+    const detail = extra || describeRecordShort(rec);
+    return `<li><b>${escapeHtml(label)}:</b> ${escapeHtml(when)} (${escapeHtml(
+      elapsed
+    )}) — ${escapeHtml(detail)}${rec.memo ? ` (메모: ${escapeHtml(rec.memo)})` : ''}</li>`;
+  };
+
+  const growthDetail = latest.latestGrowth
+    ? (() => {
+        const g = latest.latestGrowth;
+        const ageM = calculateAgeMonths(profile.birthDate, g.startTime);
+        const gender = profile.gender ?? 'boy';
+        const parts: string[] = [];
+        if (g.weightKg) {
+          const p =
+            ageM !== null ? estimatePercentile('weight', gender, ageM, g.weightKg)?.percentile : undefined;
+          parts.push(`몸무게 ${g.weightKg}kg${p ? `(WHO ${p}백분위)` : ''}`);
+        }
+        if (g.heightCm) {
+          const p =
+            ageM !== null ? estimatePercentile('height', gender, ageM, g.heightCm)?.percentile : undefined;
+          parts.push(`키 ${g.heightCm}cm${p ? `(WHO ${p}백분위)` : ''}`);
+        }
+        if (g.headCm) {
+          const p =
+            ageM !== null ? estimatePercentile('head', gender, ageM, g.headCm)?.percentile : undefined;
+          parts.push(`머리둘레 ${g.headCm}cm${p ? `(WHO ${p}백분위)` : ''}`);
+        }
+        return parts.join(' / ') || describeRecordShort(g);
+      })()
+    : undefined;
+
+  const activeSchedules = schedules.filter((s) => !s.deletedAt && s.enabled);
+
+  return `<!DOCTYPE html>
+<html lang="ko">
+<head><meta charset="utf-8"><title>${escapeHtml(profile.name)} 아기시간 지금현황</title></head>
+<body>
+<h1>[${escapeHtml(profile.name)}] 아기시간 지금현황 (빠른 조회용)</h1>
+<p><b>기준 시각:</b> ${escapeHtml(fmtFullKorean(now.toISOString().slice(0, 19)))}${
+    daysOld ? ` · <b>생후:</b> ${daysOld}일차` : ''
+  }</p>
+<ul>
+  ${fmtLine('마지막 목욕', latest.latestBath)}
+  ${fmtLine(
+    '마지막 전체 수유',
+    latest.latestFeeding,
+    latest.latestFeeding
+      ? `${describeRecordShort(latest.latestFeeding)}${
+          predictions.recommendedBreastSide
+            ? ` · 다음 추천 모유 방향: ${predictions.recommendedBreastSide === 'left' ? '왼쪽' : '오른쪽'}`
+            : ''
+        }`
+      : undefined
+  )}
+  ${fmtLine('마지막 낮잠', latest.latestNap)}
+  ${fmtLine('마지막 밤잠', latest.latestNightSleep)}
+  ${fmtLine(
+    '마지막 기저귀',
+    latest.latestDiaper,
+    latest.latestDiaper
+      ? `${describeRecordShort(latest.latestDiaper)}${
+          latest.latestDiaper.stoolColor
+            ? ` · 배변색 ${stoolColorLabel(latest.latestDiaper.stoolColor)}`
+            : ''
+        }`
+      : undefined
+  )}
+  ${fmtLine(
+    '마지막 대변',
+    latest.latestPoop,
+    latest.latestPoop
+      ? `${describeRecordShort(latest.latestPoop)}${
+          latest.latestPoop.stoolColor
+            ? ` · 배변색 ${stoolColorLabel(latest.latestPoop.stoolColor)}`
+            : ''
+        }`
+      : undefined
+  )}
+  ${fmtLine('마지막 이유식', latest.latestSolid)}
+  ${fmtLine('마지막 체온', latest.latestTemperature)}
+  ${fmtLine(`마지막 ${profile.customSlotLabel || '안약'}`, latest.latestCustomA)}
+  ${fmtLine('마지막 성장', latest.latestGrowth, growthDetail)}
+</ul>
+<p>
+  <b>오늘(${todayKey}) 누적:</b> 젖병 ${todayStats?.bottleTotalMl ?? 0}ml, 모유 ${
+    todayStats?.breastCount ?? 0
+  }회(${todayStats?.breastMin ?? 0}분), 수면 ${
+    formatDurationKorean(todayStats?.totalSleepMin ?? 0) || '0분'
+  }, 기저귀 ${(todayStats?.peeCount ?? 0) + (todayStats?.poopCount ?? 0)}회<br/>
+  <b>다음 수유 예상:</b> ${escapeHtml(predictions.nextFeedDisplay ?? '데이터 부족')} · <b>다음 낮잠 예상:</b> ${escapeHtml(
+    predictions.nextNapDisplay ?? '데이터 부족'
+  )}
+</p>
+${
+  activeSchedules.length > 0
+    ? `<p><b>진행 중인 루틴:</b> ${escapeHtml(
+        activeSchedules.map((s) => `${s.title}${s.timeOfDay ? `(${s.timeOfDay})` : ''}`).join(', ')
+      )}</p>`
+    : ''
+}
+</body>
+</html>`;
+}
+
 export function buildDailyStatsCsv(records: BabyRecord[]): string {
   const dailyMap = computeDailySummaries(records);
   const dates = Array.from(dailyMap.keys()).sort();

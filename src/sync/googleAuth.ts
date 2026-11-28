@@ -32,8 +32,10 @@ export interface GoogleUserInfo {
 }
 
 const DRIVE_SCOPE_FULL = 'https://www.googleapis.com/auth/drive';
+const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar';
 const DRIVE_SCOPES = [
   DRIVE_SCOPE_FULL,
+  CALENDAR_SCOPE,
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
 ].join(' ');
@@ -42,6 +44,7 @@ let gsiLoadPromise: Promise<void> | null = null;
 let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
 let grantedDriveScope = false;
+let grantedCalendarScope = false;
 
 export function loadGsiScript(): Promise<void> {
   if (window.google?.accounts?.oauth2) return Promise.resolve();
@@ -86,11 +89,21 @@ export function clearCachedAccessToken(): void {
   cachedToken = null;
   tokenExpiresAt = 0;
   grantedDriveScope = false;
+  grantedCalendarScope = false;
+}
+
+export function hasGrantedCalendarScope(): boolean {
+  return grantedCalendarScope;
 }
 
 function hasDriveScope(scopeStr?: string): boolean {
   if (!scopeStr) return true; // If GIS omits scope in response, verify on API call
   return /(?:^|\s)https:\/\/www\.googleapis\.com\/auth\/drive(?:\s|$)/.test(scopeStr);
+}
+
+function hasCalendarScope(scopeStr?: string): boolean {
+  if (!scopeStr) return true;
+  return /(?:^|\s)https:\/\/www\.googleapis\.com\/auth\/calendar(?:\s|$)/.test(scopeStr);
 }
 
 export async function requestGoogleAccessToken(
@@ -125,6 +138,7 @@ export async function requestGoogleAccessToken(
           cachedToken = null;
           tokenExpiresAt = 0;
           grantedDriveScope = false;
+          grantedCalendarScope = false;
           reject(
             new Error(
               'Google 로그인 동의 화면에서 "Google Drive의 모든 파일 보기, 수정, 만들기 및 삭제" 체크박스를 선택한 뒤 [계속]을 눌러주세요.'
@@ -135,6 +149,7 @@ export async function requestGoogleAccessToken(
         cachedToken = resp.access_token;
         tokenExpiresAt = Date.now() + (resp.expires_in ?? 3600) * 1000;
         grantedDriveScope = true;
+        grantedCalendarScope = hasCalendarScope(resp.scope);
         resolve(resp.access_token);
       },
       error_callback: (err) => {

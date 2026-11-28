@@ -70,6 +70,9 @@ export function SettingsTab({
   const [folderId, setFolderId] = useState(syncConfig.folderId);
   const [folderName, setFolderName] = useState(syncConfig.folderName || 'Agisigan');
   const [caregiverName, setCaregiverName] = useState(syncConfig.caregiverName || '엄마');
+  const [calendarSyncEnabled, setCalendarSyncEnabled] = useState(
+    syncConfig.calendarSyncEnabled !== false
+  );
   const [geminiApiKey, setGeminiApiKey] = useState(syncConfig.geminiApiKey ?? '');
 
   const [showGuide, setShowGuide] = useState(false);
@@ -91,6 +94,7 @@ export function SettingsTab({
     setFolderId(syncConfig.folderId);
     setFolderName(syncConfig.folderName || 'Agisigan');
     setCaregiverName(syncConfig.caregiverName || '엄마');
+    setCalendarSyncEnabled(syncConfig.calendarSyncEnabled !== false);
     setGeminiApiKey(syncConfig.geminiApiKey ?? '');
   }, [syncConfig]);
 
@@ -121,6 +125,7 @@ export function SettingsTab({
       folderId: folderId.trim(),
       folderName: folderName.trim() || 'Agisigan',
       caregiverName: caregiverName.trim() || '엄마',
+      calendarSyncEnabled,
       geminiApiKey: geminiApiKey.trim() || undefined,
     });
     await onConfigUpdated();
@@ -153,6 +158,7 @@ export function SettingsTab({
       clientId: clientId.trim(),
       folderId: folderId.trim(),
       folderName: folderName.trim() || 'Agisigan',
+      calendarId: syncConfig.calendarId,
     });
     await navigator.clipboard.writeText(code);
     setCopiedShare(true);
@@ -173,6 +179,7 @@ export function SettingsTab({
       clientId: decoded.clientId,
       folderId: decoded.folderId,
       folderName: decoded.folderName,
+      calendarId: decoded.calendarId ?? syncConfig.calendarId,
       caregiverName: caregiverName.trim() || '아빠',
     });
     setSharePaste('');
@@ -348,10 +355,10 @@ export function SettingsTab({
         {showGuide && (
           <div className="app-subtle rounded-xl p-3 text-[11px] space-y-1.5 leading-relaxed text-[var(--text-secondary)]">
             <p className="font-bold text-[var(--text-primary)]">5분 개인 Google OAuth Client ID 발급 안내</p>
-            <p>1. Google Cloud Console에서 새 프로젝트 생성 → <b>Google Drive API</b> 사용 설정</p>
-            <p>2. OAuth 동의 화면: <b>외부(Testing 모드)</b> 선택 후 엄마·아빠 Gmail을 테스트 사용자로 등록 (심사 불필요)</p>
+            <p>1. Google Cloud Console에서 새 프로젝트 생성 → <b>Google Drive API</b> 및 <b>Google Calendar API</b> 사용 설정</p>
+            <p>2. OAuth 동의 화면(데이터 액세스): <b>외부(Testing 모드)</b> 선택 → 테스트 사용자에 엄마·아빠 Gmail 추가 → 범위에 <code>.../auth/drive</code>, <code>.../auth/calendar</code> 추가</p>
             <p>3. 사용자 인증 정보 → <b>OAuth 클라이언트 ID (웹 애플리케이션)</b> 생성 → 승인된 자바스크립트 원본에 현재 앱 주소 추가</p>
-            <p>4. 생성된 Client ID를 아래에 입력해 로그인 후, 드라이브에서 공유 폴더를 배우자에게 공유하고 아래 <b>공유 코드</b>를 전달하세요.</p>
+            <p>4. 생성된 Client ID로 로그인 후, 드라이브 공유 폴더를 배우자에게 공유하고 아래 <b>공유 코드</b>를 전달하세요.</p>
           </div>
         )}
 
@@ -401,6 +408,18 @@ export function SettingsTab({
               onChange={(e) => setFolderId(e.target.value)}
               placeholder="자동 생성됨"
               className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+          </label>
+
+          <label className="flex items-center justify-between px-3 py-2 rounded-xl app-subtle cursor-pointer">
+            <span className="text-xs font-semibold">
+              OK Google / Gemini 라이브용 「아기시간」 캘린더 자동 연동
+            </span>
+            <input
+              type="checkbox"
+              checked={calendarSyncEnabled}
+              onChange={(e) => setCalendarSyncEnabled(e.target.checked)}
+              className="accent-[var(--accent-primary)] w-4 h-4"
             />
           </label>
         </div>

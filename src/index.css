@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root {
+  --bg-app: #faf9fd;
+  --bg-card: #ffffff;
+  --bg-subtle: #f3f1fa;
+  --border-subtle: #eae6f4;
+  --text-primary: #221f35;
+  --text-secondary: #686282;
+  --accent-primary: #7c72b8;
+  --accent-lavender: #a89fd0;
+  --accent-lilac: #d99ad4;
+  --accent-honey: #d8ad5c;
+}
+
+html.dark {
+  --bg-app: #12111c;
+  --bg-card: #1c1a2b;
+  --bg-subtle: #262339;
+  --border-subtle: #312d49;
+  --text-primary: #f2f0fa;
+  --text-secondary: #a7a1c4;
+  --accent-primary: #998fe0;
+  --accent-lavender: #b8b0e0;
+  --accent-lilac: #e1a8dc;
+  --accent-honey: #e3bc6e;
+}
+
+body {
+  background-color: var(--bg-app);
+  color: var(--text-primary);
+  font-family:
+    'Pretendard',
+    -apple-system,
+    BlinkMacSystemFont,
+    'Apple SD Gothic Neo',
+    'Noto Sans KR',
+    sans-serif;
+  -webkit-tap-highlight-color: transparent;
+  overscroll-behavior-y: contain;
+}
+
+.app-card {
+  background-color: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+}
+
+.app-subtle {
+  background-color: var(--bg-subtle);
+}
+
+.safe-bottom {
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom));
+}
+
+/* Custom thin scrollbar */
+::-webkit-scrollbar {
+  width: 5px;
+  height: 5px;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(124, 114, 184, 0.25);
+  border-radius: 9999px;
+}

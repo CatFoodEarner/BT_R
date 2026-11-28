@@ -1,0 +1,546 @@
+import { useEffect, useState } from 'react';
+import {
+  Check,
+  Cloud,
+  Copy,
+  Download,
+  FolderSync,
+  HelpCircle,
+  KeyRound,
+  LogOut,
+  Moon,
+  RefreshCw,
+  Share2,
+  Sun,
+  Upload,
+} from 'lucide-react';
+import {
+  bulkUpsertImportedRecords,
+  db,
+  saveProfile,
+  saveSyncConfig,
+} from '../db/database';
+import { parseBabytimeInputs } from '../importers/babytimeParser';
+import { clearCachedAccessToken } from '../sync/googleAuth';
+import {
+  connectAndEnsureFolder,
+  decodeShareCode,
+  encodeShareCode,
+} from '../sync/syncEngine';
+import type { BabyProfile, BabyRecord, SyncConfig } from '../types/baby';
+
+interface Props {
+  profile: BabyProfile;
+  records: BabyRecord[];
+  syncConfig: SyncConfig;
+  darkMode: boolean;
+  isSyncing: boolean;
+  syncMessage: string;
+  onToggleDarkMode: () => void;
+  onManualSync: () => Promise<void>;
+  onConfigUpdated: () => Promise<void>;
+}
+
+interface LocalSeedManifest {
+  babyName: string;
+  sourceZipCount: number;
+  uniqueBlockCount: number;
+  textFile: string;
+  babyPhoto?: string | null;
+  photos?: string[];
+}
+
+export function SettingsTab({
+  profile,
+  records,
+  syncConfig,
+  darkMode,
+  isSyncing,
+  syncMessage,
+  onToggleDarkMode,
+  onManualSync,
+  onConfigUpdated,
+}: Props) {
+  const [babyName, setBabyName] = useState(profile.name);
+  const [birthDate, setBirthDate] = useState(profile.birthDate ?? '');
+  const [customSlotLabel, setCustomSlotLabel] = useState(profile.customSlotLabel || '안약');
+
+  const [clientId, setClientId] = useState(syncConfig.clientId);
+  const [folderId, setFolderId] = useState(syncConfig.folderId);
+  const [folderName, setFolderName] = useState(syncConfig.folderName || 'Agisigan');
+  const [caregiverName, setCaregiverName] = useState(syncConfig.caregiverName || '엄마');
+  const [geminiApiKey, setGeminiApiKey] = useState(syncConfig.geminiApiKey ?? '');
+
+  const [showGuide, setShowGuide] = useState(false);
+  const [sharePaste, setSharePaste] = useState('');
+  const [copiedShare, setCopiedShare] = useState(false);
+  const [importStatus, setImportStatus] = useState('');
+  const [isImporting, setIsImporting] = useState(false);
+  const [localSeed, setLocalSeed] = useState<LocalSeedManifest | null>(null);
+
+  useEffect(() => {
+    setBabyName(profile.name);
+    setBirthDate(profile.birthDate ?? '');
+    setCustomSlotLabel(profile.customSlotLabel || '안약');
+  }, [profile]);
+
+  useEffect(() => {
+    setClientId(syncConfig.clientId);
+    setFolderId(syncConfig.folderId);
+    setFolderName(syncConfig.folderName || 'Agisigan');
+    setCaregiverName(syncConfig.caregiverName || '엄마');
+    setGeminiApiKey(syncConfig.geminiApiKey ?? '');
+  }, [syncConfig]);
+
+  useEffect(() => {
+    fetch('./local-seed/manifest.json')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((m) => {
+        if (m && m.uniqueBlockCount) setLocalSeed(m as LocalSeedManifest);
+      })
+      .catch(() => {});
+  }, []);
+
+  const handleSaveProfile = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveProfile({
+      ...profile,
+      name: babyName.trim() || '우리 아기',
+      birthDate,
+      customSlotLabel: customSlotLabel.trim() || '안약',
+    });
+  };
+
+  const handleSaveSyncSettings = async () => {
+    await saveSyncConfig({
+      ...syncConfig,
+      clientId: clientId.trim(),
+      folderId: folderId.trim(),
+      folderName: folderName.trim() || 'Agisigan',
+      caregiverName: caregiverName.trim() || '엄마',
+      geminiApiKey: geminiApiKey.trim() || undefined,
+    });
+    await onConfigUpdated();
+  };
+
+  const handleConnectGoogle = async () => {
+    await handleSaveSyncSettings();
+    try {
+      await connectAndEnsureFolder(true);
+      await onConfigUpdated();
+      await onManualSync();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDisconnectGoogle = async () => {
+    clearCachedAccessToken();
+    await saveSyncConfig({ ...syncConfig, userEmail: undefined });
+    await onConfigUpdated();
+  };
+
+  const handleCopyShareCode = async () => {
+    if (!clientId.trim() || !folderId.trim()) {
+      alert('먼저 Google 로그인을 완료해 Folder ID가 생성되어야 공유 코드를 만들 수 있어요.');
+      return;
+    }
+    const code = encodeShareCode({
+      v: 1,
+      clientId: clientId.trim(),
+      folderId: folderId.trim(),
+      folderName: folderName.trim() || 'Agisigan',
+    });
+    await navigator.clipboard.writeText(code);
+    setCopiedShare(true);
+    setTimeout(() => setCopiedShare(false), 2000);
+  };
+
+  const handleApplyShareCode = async () => {
+    const decoded = decodeShareCode(sharePaste);
+    if (!decoded) {
+      alert('유효하지 않은 공유 코드입니다.');
+      return;
+    }
+    setClientId(decoded.clientId);
+    setFolderId(decoded.folderId);
+    setFolderName(decoded.folderName);
+    await saveSyncConfig({
+      ...syncConfig,
+      clientId: decoded.clientId,
+      folderId: decoded.folderId,
+      folderName: decoded.folderName,
+      caregiverName: caregiverName.trim() || '아빠',
+    });
+    setSharePaste('');
+    await onConfigUpdated();
+  };
+
+  const handleImportFiles = async (fileList: FileList | null) => {
+    if (!fileList || fileList.length === 0) return;
+    setIsImporting(true);
+    setImportStatus('베이비타임 파일 분석 중...');
+    try {
+      const files = Array.from(fileList);
+      const parsed = await parseBabytimeInputs(files);
+      if (parsed.photos.length > 0) {
+        await db.photos.bulkPut(parsed.photos);
+      }
+      if (parsed.babyPhotoDataUrl) {
+        await saveProfile({ ...profile, photoDataUrl: parsed.babyPhotoDataUrl });
+      }
+      const { inserted, skipped } = await bulkUpsertImportedRecords(parsed.records);
+      setImportStatus(
+        `완료! 신규 ${inserted.toLocaleString()}건 등록 (중복 ${skipped.toLocaleString()}건 자동 제외${
+          parsed.photos.length ? `, 사진 ${parsed.photos.length}장` : ''
+        })`
+      );
+    } catch (err) {
+      setImportStatus(`불러오기 실패: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handleOneClickLocalSeed = async () => {
+    if (!localSeed) return;
+    setIsImporting(true);
+    setImportStatus('기존 폴더 베이비타임 데이터 불러오는 중...');
+    try {
+      const textRes = await fetch(`./local-seed/${localSeed.textFile}`);
+      const buf = await textRes.arrayBuffer();
+      const parsed = await parseBabytimeInputs([{ name: localSeed.textFile, buffer: buf }]);
+
+      // Load baby.jpg if present
+      if (localSeed.babyPhoto) {
+        const photoRes = await fetch(`./local-seed/${localSeed.babyPhoto}`);
+        if (photoRes.ok) {
+          const blob = await photoRes.blob();
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.readAsDataURL(blob);
+          });
+          await saveProfile({ ...profile, name: localSeed.babyName || profile.name, photoDataUrl: dataUrl });
+        }
+      }
+
+      // Load activity photos if present
+      for (const pName of localSeed.photos ?? []) {
+        const pr = await fetch(`./local-seed/photos/${pName}`);
+        if (pr.ok) {
+          const blob = await pr.blob();
+          const dataUrl = await new Promise<string>((resolve) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(String(reader.result));
+            reader.readAsDataURL(blob);
+          });
+          await db.photos.put({
+            id: pName,
+            dataUrl,
+            mimeType: blob.type || 'image/jpeg',
+            updatedAt: new Date().toISOString(),
+          });
+        }
+      }
+
+      const { inserted, skipped } = await bulkUpsertImportedRecords(parsed.records);
+      setImportStatus(
+        `완료! 기존 기록 ${inserted.toLocaleString()}건 등록 완료 (중복 ${skipped.toLocaleString()}건 제외)`
+      );
+    } catch (err) {
+      setImportStatus(`불러오기 실패: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setIsImporting(false);
+    }
+  };
+
+  const handleExportJson = () => {
+    const active = records.filter((r) => !r.deletedAt);
+    const blob = new Blob([JSON.stringify({ profile, records: active }, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `agisigan_${profile.name}_${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  return (
+    <div className="space-y-4 pb-6">
+      {/* 1. BabyTime Import */}
+      <div className="app-card rounded-2xl p-4 space-y-3">
+        <h2 className="font-bold text-sm flex items-center gap-1.5">
+          <Upload size={16} className="text-[var(--accent-primary)]" /> 베이비타임 기존 데이터 불러오기
+        </h2>
+
+        {localSeed && (
+          <div className="p-3 rounded-2xl bg-purple-50 dark:bg-purple-950/35 border border-[var(--accent-lavender)] space-y-2">
+            <div className="text-xs font-bold">
+              현재 작업 폴더의 베이비타임 기록 {localSeed.uniqueBlockCount.toLocaleString()}건 감지됨!
+            </div>
+            <p className="text-[11px] text-[var(--text-secondary)]">
+              2026-03 ~ 2026-11 기간의 모든 기록과 프로필·첨부 사진을 중복 없이 한 번에 등록합니다.
+            </p>
+            <button
+              type="button"
+              disabled={isImporting}
+              onClick={handleOneClickLocalSeed}
+              className="w-full py-2.5 rounded-xl text-white text-xs font-bold shadow-sm disabled:opacity-50"
+              style={{ backgroundColor: 'var(--accent-primary)' }}
+            >
+              {isImporting
+                ? '불러오는 중...'
+                : `기존 ${localSeed.uniqueBlockCount.toLocaleString()}건 원클릭 등록하기`}
+            </button>
+          </div>
+        )}
+
+        <label className="block border-2 border-dashed border-[var(--border-subtle)] rounded-2xl p-4 text-center cursor-pointer hover:border-[var(--accent-lavender)] transition">
+          <div className="text-xs font-semibold">
+            베이비타임 내보내기 파일 선택 (.zip / .txt 다중 선택 가능)
+          </div>
+          <div className="text-[11px] text-[var(--text-secondary)] mt-1">
+            중복 파일이나 겹치는 날짜는 해시 비교로 자동 제거됩니다
+          </div>
+          <input
+            type="file"
+            multiple
+            accept=".zip,.txt"
+            onChange={(e) => handleImportFiles(e.target.files)}
+            className="hidden"
+          />
+        </label>
+
+        {importStatus && (
+          <div className="text-xs px-3 py-2 rounded-xl app-subtle font-medium text-[var(--accent-primary)]">
+            {importStatus}
+          </div>
+        )}
+      </div>
+
+      {/* 2. Google Drive & Multi-caregiver Sync */}
+      <div className="app-card rounded-2xl p-4 space-y-3">
+        <div className="flex items-center justify-between">
+          <h2 className="font-bold text-sm flex items-center gap-1.5">
+            <Cloud size={16} className="text-[var(--accent-primary)]" /> Google Drive & 공동 양육자 동기화
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowGuide((v) => !v)}
+            className="flex items-center gap-1 text-[11px] font-semibold text-[var(--accent-primary)]"
+          >
+            <HelpCircle size={13} /> 설정 방법
+          </button>
+        </div>
+
+        {showGuide && (
+          <div className="app-subtle rounded-xl p-3 text-[11px] space-y-1.5 leading-relaxed text-[var(--text-secondary)]">
+            <p className="font-bold text-[var(--text-primary)]">5분 개인 Google OAuth Client ID 발급 안내</p>
+            <p>1. Google Cloud Console에서 새 프로젝트 생성 → <b>Google Drive API</b> 사용 설정</p>
+            <p>2. OAuth 동의 화면: <b>외부(Testing 모드)</b> 선택 후 엄마·아빠 Gmail을 테스트 사용자로 등록 (심사 불필요)</p>
+            <p>3. 사용자 인증 정보 → <b>OAuth 클라이언트 ID (웹 애플리케이션)</b> 생성 → 승인된 자바스크립트 원본에 현재 앱 주소 추가</p>
+            <p>4. 생성된 Client ID를 아래에 입력해 로그인 후, 드라이브에서 공유 폴더를 배우자에게 공유하고 아래 <b>공유 코드</b>를 전달하세요.</p>
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+              Google OAuth Client ID
+            </span>
+            <input
+              type="text"
+              value={clientId}
+              onChange={(e) => setClientId(e.target.value)}
+              placeholder="xxxxxx.apps.googleusercontent.com"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+          </label>
+
+          <div className="grid grid-cols-2 gap-2">
+            <label className="space-y-1">
+              <span className="text-[11px] font-semibold text-[var(--text-secondary)]">양육자 별명</span>
+              <input
+                type="text"
+                value={caregiverName}
+                onChange={(e) => setCaregiverName(e.target.value)}
+                placeholder="엄마 / 아빠"
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+              />
+            </label>
+            <label className="space-y-1">
+              <span className="text-[11px] font-semibold text-[var(--text-secondary)]">드라이브 폴더명</span>
+              <input
+                type="text"
+                value={folderName}
+                onChange={(e) => setFolderName(e.target.value)}
+                className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+              />
+            </label>
+          </div>
+
+          <label className="block space-y-1">
+            <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+              공유 폴더 ID (최초 로그인 시 자동 생성 · 배우자는 공유코드로 자동 입력)
+            </span>
+            <input
+              type="text"
+              value={folderId}
+              onChange={(e) => setFolderId(e.target.value)}
+              placeholder="자동 생성됨"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+          </label>
+        </div>
+
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={handleConnectGoogle}
+            className="flex-1 py-2.5 px-3 rounded-xl text-white text-xs font-bold flex items-center justify-center gap-1.5"
+            style={{ backgroundColor: 'var(--accent-primary)' }}
+          >
+            <FolderSync size={14} />
+            {syncConfig.userEmail ? '계정 재연결 / 동기화' : 'Google 로그인 및 폴더 연결'}
+          </button>
+
+          {syncConfig.userEmail && (
+            <>
+              <button
+                type="button"
+                disabled={isSyncing}
+                onClick={onManualSync}
+                className="py-2.5 px-3 rounded-xl app-subtle text-xs font-bold flex items-center gap-1"
+              >
+                <RefreshCw size={14} className={isSyncing ? 'animate-spin' : ''} /> 지금 동기화
+              </button>
+              <button
+                type="button"
+                onClick={handleDisconnectGoogle}
+                className="py-2.5 px-3 rounded-xl app-subtle text-xs text-rose-500 font-bold"
+                title="로그아웃"
+              >
+                <LogOut size={14} />
+              </button>
+            </>
+          )}
+        </div>
+
+        {syncConfig.userEmail && (
+          <div className="text-[11px] text-[var(--text-secondary)]">
+            연결됨: <b>{syncConfig.userEmail}</b> · {syncMessage || '대기 중'}
+          </div>
+        )}
+
+        {/* Spouse sharing code */}
+        <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">
+          <div className="flex items-center justify-between">
+            <span className="text-xs font-bold flex items-center gap-1">
+              <Share2 size={13} /> 배우자와 설정 공유
+            </span>
+            <button
+              type="button"
+              onClick={handleCopyShareCode}
+              className="flex items-center gap-1 px-2.5 py-1 rounded-lg app-subtle text-[11px] font-bold text-[var(--accent-primary)]"
+            >
+              {copiedShare ? <Check size={12} /> : <Copy size={12} />}
+              {copiedShare ? '복사 완료!' : '내 설정 코드 복사'}
+            </button>
+          </div>
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={sharePaste}
+              onChange={(e) => setSharePaste(e.target.value)}
+              placeholder="배우자에게 받은 공유 코드를 붙여넣으세요"
+              className="flex-1 px-3 py-1.5 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+            <button
+              type="button"
+              onClick={handleApplyShareCode}
+              className="px-3 py-1.5 rounded-xl app-subtle text-xs font-bold"
+            >
+              적용
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Baby Profile & App Preferences */}
+      <form onSubmit={handleSaveProfile} className="app-card rounded-2xl p-4 space-y-3">
+        <h2 className="font-bold text-sm">아기 프로필 및 화면 설정</h2>
+        <div className="grid grid-cols-3 gap-2">
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--text-secondary)]">아기 이름</span>
+            <input
+              type="text"
+              value={babyName}
+              onChange={(e) => setBabyName(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--text-secondary)]">생년월일</span>
+            <input
+              type="date"
+              value={birthDate}
+              onChange={(e) => setBirthDate(e.target.value)}
+              className="w-full px-2 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+          </label>
+          <label className="space-y-1">
+            <span className="text-[11px] text-[var(--text-secondary)]">사용자정의 버튼</span>
+            <input
+              type="text"
+              value={customSlotLabel}
+              onChange={(e) => setCustomSlotLabel(e.target.value)}
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+          </label>
+        </div>
+
+        <label className="block space-y-1">
+          <span className="text-[11px] text-[var(--text-secondary)] flex items-center gap-1">
+            <KeyRound size={11} /> 선택: 앱 내장 Gemini API 키 (기기에만 저장)
+          </span>
+          <input
+            type="password"
+            value={geminiApiKey}
+            onChange={(e) => setGeminiApiKey(e.target.value)}
+            placeholder="AIza..."
+            className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+          />
+        </label>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="submit"
+            onClick={handleSaveSyncSettings}
+            className="flex-1 py-2.5 rounded-xl text-white text-xs font-bold"
+            style={{ backgroundColor: 'var(--accent-primary)' }}
+          >
+            프로필 · 설정 저장
+          </button>
+          <button
+            type="button"
+            onClick={onToggleDarkMode}
+            className="px-3.5 py-2.5 rounded-xl app-subtle text-xs font-bold flex items-center gap-1.5"
+          >
+            {darkMode ? <Sun size={14} /> : <Moon size={14} />}
+            {darkMode ? '라이트모드' : '새벽 다크모드'}
+          </button>
+          <button
+            type="button"
+            onClick={handleExportJson}
+            className="px-3.5 py-2.5 rounded-xl app-subtle text-xs font-bold flex items-center gap-1"
+          >
+            <Download size={14} /> JSON 백업
+          </button>
+        </div>
+      </form>
+    </div>
+  );
+}

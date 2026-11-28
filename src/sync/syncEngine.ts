@@ -1,0 +1,442 @@
+import {
+  clearDirtyMonths,
+  db,
+  getDefaultProfile,
+  getMeta,
+  getSyncConfig,
+  monthKeyFromIso,
+  saveSyncConfig,
+  setMeta,
+} from '../db/database';
+import type { BabyProfile, BabyRecord, LiveTimer, ScheduleItem, SyncConfig } from '../types/baby';
+import { computePredictions } from '../utils/predictions';
+import { buildAiSummaryHtml, buildDailyStatsCsv } from './aiDocGenerator';
+import {
+  downloadFileBlob,
+  downloadFileText,
+  findOrCreateFolder,
+  listFilesInFolder,
+  upsertBinaryFile,
+  upsertGoogleDocFromHtml,
+  upsertGoogleSheetFromCsv,
+  upsertJsonFile,
+  type DriveFileMeta,
+} from './driveApi';
+import { fetchGoogleUserInfo, requestGoogleAccessToken } from './googleAuth';
+
+export function mergeRecordsLWW(local: BabyRecord[], incoming: BabyRecord[]): BabyRecord[] {
+  const map = new Map<string, BabyRecord>();
+  for (const r of local) {
+    map.set(r.id, r);
+  }
+  for (const r of incoming) {
+    const prev = map.get(r.id);
+    if (!prev) {
+      map.set(r.id, r);
+      continue;
+    }
+    if (r.updatedAt > prev.updatedAt) {
+      map.set(r.id, r);
+    } else if (r.updatedAt === prev.updatedAt && (r.deletedAt || !prev.deletedAt)) {
+      if (r.deletedAt && !prev.deletedAt) map.set(r.id, r);
+    }
+  }
+  return Array.from(map.values());
+}
+
+export function mergeSchedulesLWW(
+  local: ScheduleItem[],
+  incoming: ScheduleItem[]
+): ScheduleItem[] {
+  const map = new Map<string, ScheduleItem>();
+  for (const s of local) map.set(s.id, s);
+  for (const s of incoming) {
+    const prev = map.get(s.id);
+    if (!prev || s.updatedAt > prev.updatedAt) {
+      map.set(s.id, s);
+    }
+  }
+  return Array.from(map.values());
+}
+
+export interface ShareCodePayload {
+  v: 1;
+  clientId: string;
+  folderId: string;
+  folderName: string;
+}
+
+export function encodeShareCode(payload: ShareCodePayload): string {
+  const json = JSON.stringify(payload);
+  return btoa(unescape(encodeURIComponent(json)));
+}
+
+export function decodeShareCode(code: string): ShareCodePayload | null {
+  try {
+    const json = decodeURIComponent(escape(atob(code.trim())));
+    const parsed = JSON.parse(json) as Partial<ShareCodePayload>;
+    if (parsed.v === 1 && parsed.clientId && parsed.folderId) {
+      return {
+        v: 1,
+        clientId: parsed.clientId,
+        folderId: parsed.folderId,
+        folderName: parsed.folderName || 'Agisigan',
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export interface SyncProgressResult {
+  syncedAt: string;
+  pulledRecords: number;
+  pushedMonths: string[];
+  aiDocUpdated: boolean;
+  aiDocLink?: string;
+}
+
+function currentMonthKey(now = new Date()): string {
+  return `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}`;
+}
+
+async function dataUrlToBlob(dataUrl: string): Promise<Blob> {
+  const res = await fetch(dataUrl);
+  return res.blob();
+}
+
+function blobToDataUrl(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result));
+    reader.onerror = () => reject(reader.error);
+    reader.readAsDataURL(blob);
+  });
+}
+
+export async function connectAndEnsureFolder(
+  interactive = true
+): Promise<{ token: string; config: SyncConfig }> {
+  const cfg = await getSyncConfig();
+  const token = await requestGoogleAccessToken(cfg.clientId, interactive);
+  const user = await fetchGoogleUserInfo(token);
+
+  let folderId = cfg.folderId;
+  let folderName = cfg.folderName || 'Agisigan';
+  if (!folderId) {
+    const folder = await findOrCreateFolder(token, folderName);
+    folderId = folder.id;
+    folderName = folder.name;
+  }
+
+  const nextCfg: SyncConfig = {
+    ...cfg,
+    folderId,
+    folderName,
+    userEmail: user.email,
+    caregiverName: cfg.caregiverName || user.name || '양육자',
+  };
+  await saveSyncConfig(nextCfg);
+  return { token, config: nextCfg };
+}
+
+export async function syncWithDrive(opts?: {
+  interactive?: boolean;
+  forceAiDoc?: boolean;
+}): Promise<SyncProgressResult> {
+  const { token, config } = await connectAndEnsureFolder(opts?.interactive ?? false);
+  const rootFiles = await listFilesInFolder(token, config.folderId);
+
+  // Ensure sync/ and photos/ subfolders
+  let syncFolder = rootFiles.find(
+    (f) => f.name === 'sync' && f.mimeType === 'application/vnd.google-apps.folder'
+  );
+  if (!syncFolder) {
+    syncFolder = await findOrCreateFolder(token, 'sync', config.folderId);
+  }
+  let photosFolder = rootFiles.find(
+    (f) => f.name === 'photos' && f.mimeType === 'application/vnd.google-apps.folder'
+  );
+  if (!photosFolder) {
+    photosFolder = await findOrCreateFolder(token, 'photos', config.folderId);
+  }
+
+  const syncFiles = await listFilesInFolder(token, syncFolder.id);
+  const fileMap = new Map<string, DriveFileMeta>();
+  for (const f of syncFiles) fileMap.set(f.name, f);
+
+  // 1. Pull remote records (archives + all caregivers' deltas whose modifiedTime changed)
+  const lastRemoteTimes = await getMeta<Record<string, string>>('remoteFileModifiedTimes', {});
+  const nextRemoteTimes: Record<string, string> = { ...lastRemoteTimes };
+  const incomingRecords: BabyRecord[] = [];
+  const ourDeltaPrefix = `delta_${config.caregiverId}_`;
+
+  for (const f of syncFiles) {
+    const isArchive = f.name.startsWith('archive_') && f.name.endsWith('.json');
+    const isDelta = f.name.startsWith('delta_') && f.name.endsWith('.json');
+    if (!isArchive && !isDelta) continue;
+    // Skip re-downloading unchanged files
+    if (f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime) continue;
+
+    try {
+      const text = await downloadFileText(token, f.id);
+      const parsed = JSON.parse(text) as BabyRecord[];
+      if (Array.isArray(parsed)) {
+        incomingRecords.push(...parsed);
+      }
+      if (f.modifiedTime) nextRemoteTimes[f.name] = f.modifiedTime;
+    } catch {
+      // Ignore malformed individual remote file so rest of sync proceeds
+    }
+  }
+
+  const localAll = await db.records.toArray();
+  const mergedAll = mergeRecordsLWW(localAll, incomingRecords);
+  if (incomingRecords.length > 0) {
+    await db.records.bulkPut(mergedAll);
+  }
+
+  // 2. Push dirty months to caregiver-scoped delta or archive
+  const dirtyMonths = await getMeta<string[]>('dirtyMonths', []);
+  const curMonth = currentMonthKey();
+  const pushedMonths: string[] = [];
+
+  if (dirtyMonths.length > 0) {
+    const byMonth = new Map<string, BabyRecord[]>();
+    for (const r of mergedAll) {
+      const mk = monthKeyFromIso(r.startTime);
+      const arr = byMonth.get(mk) ?? [];
+      arr.push(r);
+      byMonth.set(mk, arr);
+    }
+
+    for (const mk of dirtyMonths) {
+      const monthRecs = byMonth.get(mk) ?? [];
+      if (mk === curMonth) {
+        // Only write our own caregiver delta file so spouse files are never overwritten
+        const myRecs = monthRecs.filter(
+          (r) => r.createdBy === config.caregiverId || r.createdBy === config.caregiverName || r.createdBy === 'babytime_import'
+        );
+        const fileName = `${ourDeltaPrefix}${mk}.json`;
+        const upserted = await upsertJsonFile(
+          token,
+          syncFolder.id,
+          fileName,
+          myRecs,
+          fileMap.get(fileName)?.id
+        );
+        if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
+      } else {
+        // Historical month: upload consolidated archive if changed
+        const fileName = `archive_${mk}.json`;
+        const upserted = await upsertJsonFile(
+          token,
+          syncFolder.id,
+          fileName,
+          monthRecs,
+          fileMap.get(fileName)?.id
+        );
+        if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
+      }
+      pushedMonths.push(mk);
+    }
+    await clearDirtyMonths(pushedMonths);
+  }
+
+  // 3. Profile sync
+  let profile = await getDefaultProfile();
+  const remoteProfileFile = fileMap.get('profile.json');
+  const dirtyProfile = await getMeta<boolean>('dirtyProfile', false);
+  if (remoteProfileFile && remoteProfileFile.modifiedTime !== lastRemoteTimes['profile.json']) {
+    try {
+      const rp = JSON.parse(await downloadFileText(token, remoteProfileFile.id)) as BabyProfile;
+      if (rp.updatedAt > profile.updatedAt) {
+        profile = { ...rp, id: 'default' };
+        await db.profiles.put(profile);
+      }
+      if (remoteProfileFile.modifiedTime) {
+        nextRemoteTimes['profile.json'] = remoteProfileFile.modifiedTime;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  if (dirtyProfile || !remoteProfileFile) {
+    const up = await upsertJsonFile(
+      token,
+      syncFolder.id,
+      'profile.json',
+      profile,
+      remoteProfileFile?.id
+    );
+    if (up.modifiedTime) nextRemoteTimes['profile.json'] = up.modifiedTime;
+    await setMeta('dirtyProfile', false);
+  }
+
+  // 4. Schedules sync
+  const remoteSchedFile = fileMap.get('schedules.json');
+  const localScheds = await db.schedules.toArray();
+  let mergedScheds = localScheds;
+  if (remoteSchedFile && remoteSchedFile.modifiedTime !== lastRemoteTimes['schedules.json']) {
+    try {
+      const rs = JSON.parse(await downloadFileText(token, remoteSchedFile.id)) as ScheduleItem[];
+      mergedScheds = mergeSchedulesLWW(localScheds, rs);
+      await db.schedules.bulkPut(mergedScheds);
+      if (remoteSchedFile.modifiedTime) {
+        nextRemoteTimes['schedules.json'] = remoteSchedFile.modifiedTime;
+      }
+    } catch {
+      // ignore
+    }
+  }
+  const dirtySchedules = await getMeta<boolean>('dirtySchedules', false);
+  if (dirtySchedules || !remoteSchedFile) {
+    const up = await upsertJsonFile(
+      token,
+      syncFolder.id,
+      'schedules.json',
+      mergedScheds,
+      remoteSchedFile?.id
+    );
+    if (up.modifiedTime) nextRemoteTimes['schedules.json'] = up.modifiedTime;
+    await setMeta('dirtySchedules', false);
+  }
+
+  // 5. Live timers sync (caregiver-scoped)
+  const myTimerName = `live_timer_${config.caregiverId}.json`;
+  const allLocalTimers = await db.liveTimers.toArray();
+  const myTimers = allLocalTimers.filter((t) => t.caregiverId === config.caregiverId);
+  const dirtyTimer = await getMeta<boolean>('dirtyTimer', false);
+  if (dirtyTimer) {
+    const up = await upsertJsonFile(
+      token,
+      syncFolder.id,
+      myTimerName,
+      myTimers,
+      fileMap.get(myTimerName)?.id
+    );
+    if (up.modifiedTime) nextRemoteTimes[myTimerName] = up.modifiedTime;
+    await setMeta('dirtyTimer', false);
+  }
+  for (const f of syncFiles) {
+    if (f.name.startsWith('live_timer_') && f.name !== myTimerName && f.name.endsWith('.json')) {
+      if (f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime) continue;
+      try {
+        const partnerTimers = JSON.parse(await downloadFileText(token, f.id)) as LiveTimer[];
+        // Replace partner timers from that file
+        const cgId = f.name.replace('live_timer_', '').replace('.json', '');
+        const existingPartner = allLocalTimers.filter((t) => t.caregiverId === cgId);
+        for (const old of existingPartner) {
+          if (!partnerTimers.some((p) => p.id === old.id)) {
+            await db.liveTimers.delete(old.id);
+          }
+        }
+        if (partnerTimers.length > 0) await db.liveTimers.bulkPut(partnerTimers);
+        if (f.modifiedTime) nextRemoteTimes[f.name] = f.modifiedTime;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  // 6. Sync photos (upload missing local photos, pull missing remote photos referenced in recent records)
+  const photoFiles = await listFilesInFolder(token, photosFolder.id);
+  const remotePhotoMap = new Map<string, DriveFileMeta>();
+  for (const pf of photoFiles) remotePhotoMap.set(pf.name, pf);
+
+  const localPhotos = await db.photos.toArray();
+  for (const lp of localPhotos) {
+    const remoteName = lp.id.includes('.') ? lp.id : `${lp.id}.jpg`;
+    if (!remotePhotoMap.has(remoteName)) {
+      const blob = await dataUrlToBlob(lp.dataUrl);
+      await upsertBinaryFile(token, photosFolder.id, remoteName, blob, lp.mimeType);
+    }
+  }
+  const localPhotoIds = new Set(localPhotos.map((p) => p.id));
+  for (const pf of photoFiles) {
+    if (!localPhotoIds.has(pf.name)) {
+      try {
+        const blob = await downloadFileBlob(token, pf.id);
+        const dataUrl = await blobToDataUrl(blob);
+        await db.photos.put({
+          id: pf.name,
+          dataUrl,
+          mimeType: pf.mimeType || 'image/jpeg',
+          updatedAt: pf.modifiedTime || new Date().toISOString(),
+        });
+      } catch {
+        // ignore individual photo download error
+      }
+    }
+  }
+
+  // 7. Update Gemini-readable Google Doc & Google Sheet when records/schedules changed or forced
+  let aiDocUpdated = false;
+  let aiDocLink: string | undefined;
+  let aiDocId = config.aiDocId;
+  let aiSheetId = config.aiSheetId;
+
+  const shouldUpdateAi =
+    opts?.forceAiDoc ||
+    pushedMonths.length > 0 ||
+    incomingRecords.length > 0 ||
+    dirtySchedules ||
+    !aiDocId;
+
+  if (shouldUpdateAi) {
+    const docName = `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`;
+    const sheetName = `[${profile.name}] 일별 육아 통계 (AI용)`;
+    const existingDoc =
+      rootFiles.find((f) => f.id === aiDocId) ||
+      rootFiles.find(
+        (f) => f.name === docName && f.mimeType === 'application/vnd.google-apps.document'
+      );
+    const existingSheet =
+      rootFiles.find((f) => f.id === aiSheetId) ||
+      rootFiles.find(
+        (f) => f.name === sheetName && f.mimeType === 'application/vnd.google-apps.spreadsheet'
+      );
+
+    const predictions = computePredictions(mergedAll);
+    const html = buildAiSummaryHtml(profile, mergedAll, mergedScheds, predictions);
+    const docRes = await upsertGoogleDocFromHtml(
+      token,
+      config.folderId,
+      docName,
+      html,
+      existingDoc?.id
+    );
+    aiDocId = docRes.id;
+    aiDocLink = docRes.webViewLink;
+
+    const csv = buildDailyStatsCsv(mergedAll);
+    const sheetRes = await upsertGoogleSheetFromCsv(
+      token,
+      config.folderId,
+      sheetName,
+      csv,
+      existingSheet?.id
+    );
+    aiSheetId = sheetRes.id;
+    aiDocUpdated = true;
+  }
+
+  const syncedAt = new Date().toISOString();
+  await setMeta('remoteFileModifiedTimes', nextRemoteTimes);
+  await saveSyncConfig({
+    ...config,
+    aiDocId,
+    aiSheetId,
+    lastSyncAt: syncedAt,
+    ...(aiDocUpdated ? { lastAiDocSyncAt: syncedAt } : {}),
+  });
+
+  return {
+    syncedAt,
+    pulledRecords: incomingRecords.length,
+    pushedMonths,
+    aiDocUpdated,
+    aiDocLink,
+  };
+}

@@ -18,7 +18,13 @@ import {
   RECORD_META,
   type RecordType,
 } from '../types/baby';
-import { activeRecords, dateKey, formatDateKorean } from '../utils/stats';
+import {
+  activeRecords,
+  computeDailySummaries,
+  dateKey,
+  formatDateKorean,
+  formatDurationKorean,
+} from '../utils/stats';
 import { RecordRow } from '../components/RecordRow';
 
 interface Props {
@@ -32,6 +38,8 @@ export function TimelineTab({ profile, records, onEditRecord }: Props) {
     () => activeRecords(records).sort((a, b) => b.startTime.localeCompare(a.startTime)),
     [records]
   );
+
+  const dailySummaries = useMemo(() => computeDailySummaries(active), [active]);
 
   const defaultMonth = useMemo(() => {
     const todayStr = format(new Date(), 'yyyy-MM-dd');
@@ -227,26 +235,79 @@ export function TimelineTab({ profile, records, onEditRecord }: Props) {
             조건에 맞는 기록이 없습니다.
           </div>
         ) : (
-          groupedByDay.map(([day, list]) => (
-            <div key={day} className="space-y-1.5">
-              <div className="flex items-center justify-between px-1">
-                <span className="text-xs font-bold text-[var(--text-secondary)]">
-                  {formatDateKorean(day)}
-                </span>
-                <span className="text-[11px] text-[var(--text-secondary)]">{list.length}건</span>
+          groupedByDay.map(([day, list]) => {
+            const dayStats = dailySummaries.get(day);
+            const extras: string[] = [];
+            if (dayStats && dayStats.solidCount > 0) {
+              const solidAmt = [
+                dayStats.solidMl ? `${dayStats.solidMl}ml` : '',
+                dayStats.solidG ? `${dayStats.solidG}g` : '',
+              ]
+                .filter(Boolean)
+                .join(' + ');
+              extras.push(`이유식 ${dayStats.solidCount}회${solidAmt ? ` (${solidAmt})` : ''}`);
+            }
+            if (dayStats && dayStats.bathCount > 0) extras.push(`목욕 ${dayStats.bathCount}회`);
+            if (dayStats && dayStats.pumpingMl > 0) extras.push(`유축 ${dayStats.pumpingMl}ml`);
+            if (dayStats && dayStats.tummyMin > 0) extras.push(`터미타임 ${dayStats.tummyMin}분`);
+
+            return (
+              <div key={day} className="space-y-1.5">
+                <div className="flex items-center justify-between px-1">
+                  <span className="text-xs font-bold text-[var(--text-secondary)]">
+                    {formatDateKorean(day)}
+                  </span>
+                  <span className="text-[11px] text-[var(--text-secondary)]">{list.length}건</span>
+                </div>
+
+                {/* Per-day cumulative summary card */}
+                <div className="app-card rounded-2xl p-2.5 space-y-1.5">
+                  <div className="grid grid-cols-4 gap-1.5 text-center">
+                    <div className="app-subtle rounded-xl py-1.5 px-1">
+                      <div className="text-[10px] text-[var(--text-secondary)]">젖병</div>
+                      <div className="text-xs font-extrabold text-amber-600 dark:text-amber-300">
+                        {dayStats?.bottleTotalMl ?? 0}ml
+                      </div>
+                    </div>
+                    <div className="app-subtle rounded-xl py-1.5 px-1">
+                      <div className="text-[10px] text-[var(--text-secondary)]">모유</div>
+                      <div className="text-xs font-extrabold text-pink-600 dark:text-pink-300">
+                        {dayStats?.breastCount ?? 0}회·{dayStats?.breastMin ?? 0}m
+                      </div>
+                    </div>
+                    <div className="app-subtle rounded-xl py-1.5 px-1">
+                      <div className="text-[10px] text-[var(--text-secondary)]">수면</div>
+                      <div className="text-xs font-extrabold text-indigo-600 dark:text-indigo-300">
+                        {formatDurationKorean(dayStats?.totalSleepMin ?? 0) || '0분'}
+                      </div>
+                    </div>
+                    <div className="app-subtle rounded-xl py-1.5 px-1">
+                      <div className="text-[10px] text-[var(--text-secondary)]">기저귀</div>
+                      <div className="text-xs font-extrabold text-teal-600 dark:text-teal-300">
+                        소{dayStats?.peeCount ?? 0}·대{dayStats?.poopCount ?? 0}
+                      </div>
+                    </div>
+                  </div>
+                  {extras.length > 0 && (
+                    <div className="text-[10px] text-[var(--text-secondary)] px-1 font-medium">
+                      {extras.join(' · ')}
+                    </div>
+                  )}
+                </div>
+
+                <div className="space-y-1.5">
+                  {list.map((rec) => (
+                    <RecordRow
+                      key={rec.id}
+                      record={rec}
+                      customSlotLabel={profile.customSlotLabel}
+                      onSelect={onEditRecord}
+                    />
+                  ))}
+                </div>
               </div>
-              <div className="space-y-1.5">
-                {list.map((rec) => (
-                  <RecordRow
-                    key={rec.id}
-                    record={rec}
-                    customSlotLabel={profile.customSlotLabel}
-                    onSelect={onEditRecord}
-                  />
-                ))}
-              </div>
-            </div>
-          ))
+            );
+          })
         )}
         {filtered.length > 300 && (
           <p className="text-center text-[11px] text-[var(--text-secondary)]">

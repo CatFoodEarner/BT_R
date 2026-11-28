@@ -23,6 +23,7 @@ import {
 import { parseBabytimeInputs } from '../importers/babytimeParser';
 import { clearCachedAccessToken } from '../sync/googleAuth';
 import {
+  cleanupDuplicateResources,
   connectAndEnsureFolder,
   decodeShareCode,
   encodeShareCode,
@@ -73,6 +74,16 @@ export function SettingsTab({
   const [calendarSyncEnabled, setCalendarSyncEnabled] = useState(
     syncConfig.calendarSyncEnabled !== false
   );
+  const [calendarTarget, setCalendarTarget] = useState<'dedicated' | 'primary'>(
+    syncConfig.calendarTarget ?? 'dedicated'
+  );
+  const [tasksSyncEnabled, setTasksSyncEnabled] = useState(
+    syncConfig.tasksSyncEnabled !== false
+  );
+  const [tasksTarget, setTasksTarget] = useState<'dedicated' | 'default'>(
+    syncConfig.tasksTarget ?? 'dedicated'
+  );
+  const [cleanupMsg, setCleanupMsg] = useState('');
   const [geminiApiKey, setGeminiApiKey] = useState(syncConfig.geminiApiKey ?? '');
 
   const [showGuide, setShowGuide] = useState(false);
@@ -95,6 +106,9 @@ export function SettingsTab({
     setFolderName(syncConfig.folderName || 'Agisigan');
     setCaregiverName(syncConfig.caregiverName || '엄마');
     setCalendarSyncEnabled(syncConfig.calendarSyncEnabled !== false);
+    setCalendarTarget(syncConfig.calendarTarget ?? 'dedicated');
+    setTasksSyncEnabled(syncConfig.tasksSyncEnabled !== false);
+    setTasksTarget(syncConfig.tasksTarget ?? 'dedicated');
     setGeminiApiKey(syncConfig.geminiApiKey ?? '');
   }, [syncConfig]);
 
@@ -126,6 +140,9 @@ export function SettingsTab({
       folderName: folderName.trim() || 'Agisigan',
       caregiverName: caregiverName.trim() || '엄마',
       calendarSyncEnabled,
+      calendarTarget,
+      tasksSyncEnabled,
+      tasksTarget,
       geminiApiKey: geminiApiKey.trim() || undefined,
     });
     await onConfigUpdated();
@@ -159,6 +176,7 @@ export function SettingsTab({
       folderId: folderId.trim(),
       folderName: folderName.trim() || 'Agisigan',
       calendarId: syncConfig.calendarId,
+      tasksListId: syncConfig.tasksListId,
     });
     await navigator.clipboard.writeText(code);
     setCopiedShare(true);
@@ -180,6 +198,7 @@ export function SettingsTab({
       folderId: decoded.folderId,
       folderName: decoded.folderName,
       calendarId: decoded.calendarId ?? syncConfig.calendarId,
+      tasksListId: decoded.tasksListId ?? syncConfig.tasksListId,
       caregiverName: caregiverName.trim() || '아빠',
     });
     setSharePaste('');
@@ -355,8 +374,8 @@ export function SettingsTab({
         {showGuide && (
           <div className="app-subtle rounded-xl p-3 text-[11px] space-y-1.5 leading-relaxed text-[var(--text-secondary)]">
             <p className="font-bold text-[var(--text-primary)]">5분 개인 Google OAuth Client ID 발급 안내</p>
-            <p>1. Google Cloud Console에서 새 프로젝트 생성 → <b>Google Drive API</b> 및 <b>Google Calendar API</b> 사용 설정</p>
-            <p>2. OAuth 동의 화면(데이터 액세스): <b>외부(Testing 모드)</b> 선택 → 테스트 사용자에 엄마·아빠 Gmail 추가 → 범위에 <code>.../auth/drive</code>, <code>.../auth/calendar</code> 추가</p>
+            <p>1. Google Cloud Console에서 새 프로젝트 생성 → <b>Google Drive API</b>, <b>Google Calendar API</b>, <b>Google Tasks API</b> 사용 설정</p>
+            <p>2. OAuth 동의 화면(데이터 액세스): <b>외부(Testing 모드)</b> 선택 → 테스트 사용자에 엄마·아빠 Gmail 추가 → 범위에 <code>.../auth/drive</code>, <code>.../auth/calendar</code>, <code>.../auth/tasks</code> 추가</p>
             <p>3. 사용자 인증 정보 → <b>OAuth 클라이언트 ID (웹 애플리케이션)</b> 생성 → 승인된 자바스크립트 원본에 현재 앱 주소 추가</p>
             <p>4. 생성된 Client ID로 로그인 후, 드라이브 공유 폴더를 배우자에게 공유하고 아래 <b>공유 코드</b>를 전달하세요.</p>
           </div>
@@ -411,17 +430,59 @@ export function SettingsTab({
             />
           </label>
 
-          <label className="flex items-center justify-between px-3 py-2 rounded-xl app-subtle cursor-pointer">
-            <span className="text-xs font-semibold">
-              OK Google / Gemini 라이브용 「아기시간」 캘린더 자동 연동
-            </span>
-            <input
-              type="checkbox"
-              checked={calendarSyncEnabled}
-              onChange={(e) => setCalendarSyncEnabled(e.target.checked)}
-              className="accent-[var(--accent-primary)] w-4 h-4"
-            />
-          </label>
+          <div className="app-subtle rounded-xl p-2.5 space-y-2">
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-xs font-semibold">
+                Google Tasks 1홉 초고속 연동 (Gemini용)
+              </span>
+              <input
+                type="checkbox"
+                checked={tasksSyncEnabled}
+                onChange={(e) => setTasksSyncEnabled(e.target.checked)}
+                className="accent-[var(--accent-primary)] w-4 h-4"
+              />
+            </label>
+            {tasksSyncEnabled && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-[var(--text-secondary)]">Tasks 저장 목록</span>
+                <select
+                  value={tasksTarget}
+                  onChange={(e) => setTasksTarget(e.target.value as 'dedicated' | 'default')}
+                  className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[11px] font-semibold"
+                >
+                  <option value="dedicated">전용 「아기시간」 목록 (기본)</option>
+                  <option value="default">기본 할 일 목록 (@default)</option>
+                </select>
+              </div>
+            )}
+          </div>
+
+          <div className="app-subtle rounded-xl p-2.5 space-y-2">
+            <label className="flex items-center justify-between cursor-pointer">
+              <span className="text-xs font-semibold">
+                Google Calendar 연동 (3일 일별 요약)
+              </span>
+              <input
+                type="checkbox"
+                checked={calendarSyncEnabled}
+                onChange={(e) => setCalendarSyncEnabled(e.target.checked)}
+                className="accent-[var(--accent-primary)] w-4 h-4"
+              />
+            </label>
+            {calendarSyncEnabled && (
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="text-[var(--text-secondary)]">캘린더 저장 위치</span>
+                <select
+                  value={calendarTarget}
+                  onChange={(e) => setCalendarTarget(e.target.value as 'dedicated' | 'primary')}
+                  className="px-2 py-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-card)] text-[11px] font-semibold"
+                >
+                  <option value="dedicated">전용 「아기시간」 캘린더 (기본)</option>
+                  <option value="primary">기본 캘린더 (1홉 최속)</option>
+                </select>
+              </div>
+            )}
+          </div>
         </div>
 
         <div className="flex flex-wrap gap-2">
@@ -458,8 +519,35 @@ export function SettingsTab({
         </div>
 
         {syncConfig.userEmail && (
-          <div className="text-[11px] text-[var(--text-secondary)]">
-            연결됨: <b>{syncConfig.userEmail}</b> · {syncMessage || '대기 중'}
+          <div className="flex items-center justify-between gap-2 flex-wrap text-[11px] text-[var(--text-secondary)]">
+            <span>
+              연결됨: <b>{syncConfig.userEmail}</b> · {syncMessage || '대기 중'}
+            </span>
+            <button
+              type="button"
+              onClick={async () => {
+                setCleanupMsg('중복 리소스 정리 중...');
+                try {
+                  const res = await cleanupDuplicateResources();
+                  setCleanupMsg(
+                    `정리 완료: 중복 문서 ${res.trashedDocs}개, 중복 캘린더 ${res.deletedCalendars}개 제거됨`
+                  );
+                  await onConfigUpdated();
+                } catch (err) {
+                  setCleanupMsg(
+                    `정리 실패: ${err instanceof Error ? err.message : String(err)}`
+                  );
+                }
+              }}
+              className="px-2.5 py-1 rounded-lg app-subtle font-bold text-[var(--accent-primary)] hover:brightness-95"
+            >
+              중복 캘린더·문서 정리
+            </button>
+          </div>
+        )}
+        {cleanupMsg && (
+          <div className="text-[11px] px-3 py-1.5 rounded-xl app-subtle text-[var(--accent-primary)] font-medium">
+            {cleanupMsg}
           </div>
         )}
 

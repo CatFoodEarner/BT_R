@@ -215,3 +215,11 @@ export async function upsertBinaryFile(
     : { name: fileName, parents: [folderId], mimeType };
   return multipartUpload(token, metadata, blob, mimeType, existingFileId);
 }
+
+export async function trashDriveFile(token: string, fileId: string): Promise<void> {
+  await authFetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, token, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ trashed: true }),
+  });
+}

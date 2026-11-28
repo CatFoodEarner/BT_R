@@ -138,10 +138,17 @@ export interface SyncConfig {
   aiQuickDocId?: string;
   aiSheetId?: string;
   calendarSyncEnabled?: boolean;
+  calendarTarget?: 'dedicated' | 'primary';
   calendarId?: string;
   calendarName?: string;
   lastCalendarSyncAt?: string;
   calendarSyncError?: string;
+  tasksSyncEnabled?: boolean;
+  tasksTarget?: 'dedicated' | 'default';
+  tasksListId?: string;
+  tasksListName?: string;
+  lastTasksSyncAt?: string;
+  tasksSyncError?: string;
   geminiApiKey?: string;
 }
 

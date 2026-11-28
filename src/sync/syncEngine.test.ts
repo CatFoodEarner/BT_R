@@ -11,6 +11,7 @@ import {
 } from './aiDocGenerator';
 import { buildCalendarPlan } from './calendarSync';
 import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
+import { buildTasksPayload } from './tasksSync';
 
 function makeRec(overrides: Partial<BabyRecord>): BabyRecord {
   return {
@@ -107,6 +108,8 @@ describe('AI Doc & CSV generator', () => {
         amountMl: undefined,
       }),
       makeRec({ id: 'f1', type: 'formula', startTime: '2026-11-28T09:00:00', amountMl: 150 }),
+      makeRec({ id: 'f_yest', type: 'formula', startTime: '2026-11-27T14:00:00', amountMl: 200 }),
+      makeRec({ id: 'solid_yest', type: 'solid', startTime: '2026-11-27T12:00:00', amountMl: 70, amountUnit: 'ml', foodItems: ['소고기미음'] }),
       makeRec({ id: 'w1', type: 'water', startTime: '2026-11-28T10:30:00', amountMl: 40 }),
       makeRec({
         id: 'nap1',
@@ -150,10 +153,13 @@ describe('AI Doc & CSV generator', () => {
     expect(quickHtml).toContain('마지막 목욕');
     expect(quickHtml).toContain('마지막 물');
     expect(quickHtml).toContain('물 40ml');
-    expect(quickHtml).toContain('젖병 150ml');
+    expect(quickHtml).toContain('젖병150ml');
+    expect(quickHtml).toContain('어제(2026-11-27) 누적');
+    expect(quickHtml).toContain('젖병200ml');
+    expect(quickHtml).toContain('이유식1회70ml');
     expect(quickHtml).toContain('오후 9:15');
     expect(quickHtml).toContain('오전 6:30');
-    expect(quickHtml.length).toBeLessThan(4500);
+    expect(quickHtml.length).toBeLessThan(8000);
 
     const calEvents = buildCalendarPlan(
       profile,
@@ -166,6 +172,10 @@ describe('AI Doc & CSV generator', () => {
     expect(snapshotEv).toBeDefined();
     expect(snapshotEv!.description).toContain('오후 9:15');
     expect(snapshotEv!.description).toContain('물 40ml');
+    const yestSummaryEv = calEvents.find((e) => e.agisiganKey === 'day_summary_2026-11-27');
+    expect(yestSummaryEv).toBeDefined();
+    expect(yestSummaryEv!.summary).toContain('젖병200ml');
+    expect(yestSummaryEv!.summary).toContain('이유식1회70ml');
     expect(calEvents.some((e) => e.agisiganKey === 'rec_ns1' && e.summary.includes('밤잠'))).toBe(
       true
     );
@@ -175,6 +185,16 @@ describe('AI Doc & CSV generator', () => {
     expect(
       calEvents.some((e) => e.agisiganKey === 'sched_s1' && e.summary.includes('목욕하기'))
     ).toBe(true);
+
+    const tasks = buildTasksPayload(profile, syntheticRecords, schedules, predictions, now);
+    expect(tasks.statusTitle).toContain('지금현황');
+    expect(tasks.statusNotes.length).toBeLessThanOrEqual(7500);
+    expect(tasks.statusNotes).toContain('어제(2026-11-27)');
+    expect(tasks.statusNotes).toContain('젖병200ml');
+    expect(tasks.statusNotes).toContain('이유식1회70ml');
+    expect(tasks.statusNotes).toContain('오후 9:15');
+    expect(tasks.statsTitle).toContain('최근 14일');
+    expect(tasks.statsNotes.length).toBeLessThanOrEqual(7500);
   });
 
   const parentDir = path.resolve(__dirname, '..', '..', '..');

@@ -15,12 +15,16 @@ import {
   buildAiSummaryHtml,
   buildDailyStatsCsv,
 } from './aiDocGenerator';
-import { syncAgisiganCalendar } from './calendarSync';
+import {
+  cleanupDuplicateAgisiganCalendars,
+  syncAgisiganCalendar,
+} from './calendarSync';
 import {
   downloadFileBlob,
   downloadFileText,
   findOrCreateFolder,
   listFilesInFolder,
+  trashDriveFile,
   upsertBinaryFile,
   upsertGoogleDocFromHtml,
   upsertGoogleSheetFromCsv,
@@ -30,8 +34,10 @@ import {
 import {
   fetchGoogleUserInfo,
   hasGrantedCalendarScope,
+  hasGrantedTasksScope,
   requestGoogleAccessToken,
 } from './googleAuth';
+import { syncAgisiganTasks } from './tasksSync';
 
 export function mergeRecordsLWW(local: BabyRecord[], incoming: BabyRecord[]): BabyRecord[] {
   const map = new Map<string, BabyRecord>();
@@ -74,6 +80,7 @@ export interface ShareCodePayload {
   folderId: string;
   folderName: string;
   calendarId?: string;
+  tasksListId?: string;
 }
 
 export function encodeShareCode(payload: ShareCodePayload): string {
@@ -92,6 +99,7 @@ export function decodeShareCode(code: string): ShareCodePayload | null {
         folderId: parsed.folderId,
         folderName: parsed.folderName || 'Agisigan',
         calendarId: parsed.calendarId,
+        tasksListId: parsed.tasksListId,
       };
     }
     return null;
@@ -164,7 +172,93 @@ export async function connectAndEnsureFolder(
   return { token, config: nextCfg };
 }
 
+let inFlightSync: Promise<SyncProgressResult> | null = null;
+
+async function trashDuplicateRootFiles(
+  token: string,
+  rootFiles: DriveFileMeta[],
+  keepId: string | undefined,
+  names: string[],
+  mimeType: string
+): Promise<number> {
+  if (!keepId) return 0;
+  let trashed = 0;
+  for (const f of rootFiles) {
+    if (f.id !== keepId && f.mimeType === mimeType && names.includes(f.name)) {
+      await trashDriveFile(token, f.id).catch(() => {});
+      trashed += 1;
+    }
+  }
+  return trashed;
+}
+
+export async function cleanupDuplicateResources(): Promise<{
+  trashedDocs: number;
+  deletedCalendars: number;
+}> {
+  const { token, config } = await connectAndEnsureFolder(true, false);
+  const profile = await getDefaultProfile();
+  const rootFiles = await listFilesInFolder(token, config.folderId);
+
+  const quickDocName = `[${profile.name}] 아기시간 지금현황`;
+  const docName = `[${profile.name}] 육아 상세기록 (최근14일)`;
+  const legacyDocName = `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`;
+  const sheetName = `[${profile.name}] 일별 육아 통계 (AI용)`;
+
+  let trashedDocs = 0;
+  trashedDocs += await trashDuplicateRootFiles(
+    token,
+    rootFiles,
+    config.aiQuickDocId || rootFiles.find((f) => f.name === quickDocName)?.id,
+    [quickDocName],
+    'application/vnd.google-apps.document'
+  );
+  trashedDocs += await trashDuplicateRootFiles(
+    token,
+    rootFiles,
+    config.aiDocId || rootFiles.find((f) => f.name === docName || f.name === legacyDocName)?.id,
+    [docName, legacyDocName],
+    'application/vnd.google-apps.document'
+  );
+  trashedDocs += await trashDuplicateRootFiles(
+    token,
+    rootFiles,
+    config.aiSheetId || rootFiles.find((f) => f.name === sheetName)?.id,
+    [sheetName],
+    'application/vnd.google-apps.spreadsheet'
+  );
+
+  let deletedCalendars = 0;
+  if (hasGrantedCalendarScope() && config.calendarTarget !== 'primary') {
+    const calClean = await cleanupDuplicateAgisiganCalendars(
+      token,
+      config.calendarId,
+      config.calendarName || '아기시간'
+    );
+    deletedCalendars = calClean.deletedCount;
+    if (calClean.keepId && calClean.keepId !== config.calendarId) {
+      await saveSyncConfig({ ...config, calendarId: calClean.keepId });
+    }
+  }
+
+  return { trashedDocs, deletedCalendars };
+}
+
 export async function syncWithDrive(opts?: {
+  interactive?: boolean;
+  forceAiDoc?: boolean;
+  forceConsent?: boolean;
+}): Promise<SyncProgressResult> {
+  if (inFlightSync) {
+    return inFlightSync;
+  }
+  inFlightSync = runSyncWithDriveInternal(opts).finally(() => {
+    inFlightSync = null;
+  });
+  return inFlightSync;
+}
+
+async function runSyncWithDriveInternal(opts?: {
   interactive?: boolean;
   forceAiDoc?: boolean;
   forceConsent?: boolean;
@@ -418,6 +512,7 @@ export async function syncWithDrive(opts?: {
   if (shouldUpdateAi) {
     const quickDocName = `[${profile.name}] 아기시간 지금현황`;
     const docName = `[${profile.name}] 육아 상세기록 (최근14일)`;
+    const legacyDocName = `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`;
     const sheetName = `[${profile.name}] 일별 육아 통계 (AI용)`;
 
     const existingQuickDoc =
@@ -429,7 +524,7 @@ export async function syncWithDrive(opts?: {
       rootFiles.find((f) => f.id === aiDocId) ||
       rootFiles.find(
         (f) =>
-          (f.name === docName || f.name === `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`) &&
+          (f.name === docName || f.name === legacyDocName) &&
           f.mimeType === 'application/vnd.google-apps.document'
       );
     const existingSheet =
@@ -468,15 +563,39 @@ export async function syncWithDrive(opts?: {
       existingSheet?.id
     );
     aiSheetId = sheetRes.id;
+
+    // Clean up any accidental duplicate Drive docs created by earlier concurrent syncs
+    await trashDuplicateRootFiles(
+      token,
+      rootFiles,
+      aiQuickDocId,
+      [quickDocName],
+      'application/vnd.google-apps.document'
+    );
+    await trashDuplicateRootFiles(
+      token,
+      rootFiles,
+      aiDocId,
+      [docName, legacyDocName],
+      'application/vnd.google-apps.document'
+    );
+    await trashDuplicateRootFiles(
+      token,
+      rootFiles,
+      aiSheetId,
+      [sheetName],
+      'application/vnd.google-apps.spreadsheet'
+    );
+
     aiDocUpdated = true;
   }
 
-  // 8. Sync dedicated Google Calendar for instant OK Google / Gemini Live queries
+  // 8. Sync dedicated (or primary) Google Calendar for OK Google / Gemini Live queries
   let calendarId = config.calendarId;
   let lastCalendarSyncAt = config.lastCalendarSyncAt;
   let calendarSyncError: string | undefined;
 
-  if (config.calendarSyncEnabled !== false && shouldUpdateAi) {
+  if (config.calendarSyncEnabled !== false && (shouldUpdateAi || !lastCalendarSyncAt)) {
     if (hasGrantedCalendarScope()) {
       try {
         const calRes = await syncAgisiganCalendar(
@@ -498,6 +617,33 @@ export async function syncWithDrive(opts?: {
     }
   }
 
+  // 9. Sync Google Tasks (1-hop ultra-fast lookup in '아기시간' list)
+  let tasksListId = config.tasksListId;
+  let lastTasksSyncAt = config.lastTasksSyncAt;
+  let tasksSyncError: string | undefined;
+
+  if (config.tasksSyncEnabled !== false && (shouldUpdateAi || !lastTasksSyncAt)) {
+    if (hasGrantedTasksScope()) {
+      try {
+        const tasksRes = await syncAgisiganTasks(
+          token,
+          config,
+          profile,
+          mergedAll,
+          mergedScheds,
+          predictions
+        );
+        tasksListId = tasksRes.tasksListId;
+        lastTasksSyncAt = new Date().toISOString();
+      } catch (err) {
+        tasksSyncError = err instanceof Error ? err.message : String(err);
+      }
+    } else {
+      tasksSyncError =
+        'Google 로그인 동의 화면에서 Google Tasks 권한 체크박스를 선택해 주시면 1홉 초고속 조회가 활성화됩니다.';
+    }
+  }
+
   const syncedAt = new Date().toISOString();
   await setMeta('remoteFileModifiedTimes', nextRemoteTimes);
   await saveSyncConfig({
@@ -508,6 +654,9 @@ export async function syncWithDrive(opts?: {
     calendarId,
     lastCalendarSyncAt,
     calendarSyncError,
+    tasksListId,
+    lastTasksSyncAt,
+    tasksSyncError,
     lastSyncAt: syncedAt,
     ...(aiDocUpdated ? { lastAiDocSyncAt: syncedAt } : {}),
   });

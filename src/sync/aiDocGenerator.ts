@@ -16,6 +16,8 @@ import {
   computeDailySummaries,
   dateKey,
   describeRecordShort,
+  formatCompactDaySummaryLine,
+  formatCompactDayTimelineLines,
   formatDaySleepSessions,
   formatDurationKorean,
   formatElapsedKorean,
@@ -362,7 +364,6 @@ export function buildAiQuickSnapshotHtml(
   const dailyMap = computeDailySummaries(active);
   const todayKey = format(now, 'yyyy-MM-dd');
   const yesterdayKey = format(subDays(now, 1), 'yyyy-MM-dd');
-  const todayStats = dailyMap.get(todayKey);
 
   const fmtLine = (label: string, rec?: BabyRecord, extra?: string) => {
     if (!rec) return `<li><b>${escapeHtml(label)}:</b> 기록 없음</li>`;
@@ -402,6 +403,20 @@ export function buildAiQuickSnapshotHtml(
     : undefined;
 
   const activeSchedules = schedules.filter((s) => !s.deletedAt && s.enabled);
+
+  const todayCompact = formatCompactDaySummaryLine(todayKey, dailyMap.get(todayKey));
+  const yesterdayCompact = formatCompactDaySummaryLine(yesterdayKey, dailyMap.get(yesterdayKey));
+  const todayTimeline = formatCompactDayTimelineLines(active, todayKey, profile.customSlotLabel);
+  const yesterdayTimeline = formatCompactDayTimelineLines(
+    active,
+    yesterdayKey,
+    profile.customSlotLabel
+  );
+  const last7Lines: string[] = [];
+  for (let i = 0; i < 7; i++) {
+    const dStr = format(subDays(now, i), 'yyyy-MM-dd');
+    last7Lines.push(`<li>${escapeHtml(formatCompactDaySummaryLine(dStr, dailyMap.get(dStr)))}</li>`);
+  }
 
   return `<!DOCTYPE html>
 <html lang="ko">
@@ -455,11 +470,8 @@ export function buildAiQuickSnapshotHtml(
   ${fmtLine('마지막 성장', latest.latestGrowth, growthDetail)}
 </ul>
 <p>
-  <b>오늘(${todayKey}) 누적:</b> 젖병 ${todayStats?.bottleTotalMl ?? 0}ml, 물 ${todayStats?.waterMl ?? 0}ml(${todayStats?.waterCount ?? 0}회), 모유 ${
-    todayStats?.breastCount ?? 0
-  }회(${todayStats?.breastMin ?? 0}분), 수면 ${
-    formatDurationKorean(todayStats?.totalSleepMin ?? 0) || '0분'
-  }, 기저귀 ${(todayStats?.peeCount ?? 0) + (todayStats?.poopCount ?? 0)}회<br/>
+  <b>오늘(${todayKey}) 누적:</b> ${escapeHtml(todayCompact)}<br/>
+  <b>어제(${yesterdayKey}) 누적:</b> ${escapeHtml(yesterdayCompact)}<br/>
   <b>다음 수유 예상:</b> ${escapeHtml(predictions.nextFeedDisplay ?? '데이터 부족')} · <b>다음 낮잠 예상:</b> ${escapeHtml(
     predictions.nextNapDisplay ?? '데이터 부족'
   )}
@@ -475,6 +487,20 @@ ${
       )}</p>`
     : ''
 }
+<h3>오늘(${todayKey}) 타임라인</h3>
+<ul>${
+    todayTimeline.length
+      ? todayTimeline.map((l) => `<li>${escapeHtml(l)}</li>`).join('')
+      : '<li>기록 없음</li>'
+  }</ul>
+<h3>어제(${yesterdayKey}) 타임라인</h3>
+<ul>${
+    yesterdayTimeline.length
+      ? yesterdayTimeline.map((l) => `<li>${escapeHtml(l)}</li>`).join('')
+      : '<li>기록 없음</li>'
+  }</ul>
+<h3>최근 7일 일별 요약</h3>
+<ul>${last7Lines.join('')}</ul>
 </body>
 </html>`;
 }

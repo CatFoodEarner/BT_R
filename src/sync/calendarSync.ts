@@ -14,6 +14,8 @@ import {
   activeRecords,
   computeDailySummaries,
   describeRecordShort,
+  formatCompactDaySummaryLine,
+  formatCompactDayTimelineLines,
   formatDaySleepSessions,
   formatDurationKorean,
   formatElapsedKorean,
@@ -77,6 +79,7 @@ export function buildCalendarPlan(
   const dailyMap = computeDailySummaries(active);
   const todayStr = format(now, 'yyyy-MM-dd');
   const yesterdayStr = format(subDays(now, 1), 'yyyy-MM-dd');
+  const twoDaysAgoStr = format(subDays(now, 2), 'yyyy-MM-dd');
   const todayStats = dailyMap.get(todayStr);
 
   const events: PlannedCalendarEvent[] = [];
@@ -97,6 +100,21 @@ export function buildCalendarPlan(
 
   const yesterdaySleeps = formatDaySleepSessions(active, yesterdayStr);
   const todaySleeps = formatDaySleepSessions(active, todayStr);
+  const todayCompactSummary = formatCompactDaySummaryLine(todayStr, todayStats);
+  const yesterdayCompactSummary = formatCompactDaySummaryLine(
+    yesterdayStr,
+    dailyMap.get(yesterdayStr)
+  );
+  const todayTimelineLines = formatCompactDayTimelineLines(
+    active,
+    todayStr,
+    profile.customSlotLabel
+  );
+  const yesterdayTimelineLines = formatCompactDayTimelineLines(
+    active,
+    yesterdayStr,
+    profile.customSlotLabel
+  );
 
   const descLines = [
     `[${profile.name} 아기시간 지금현황] (${format(now, 'M/d a h:mm', { locale: ko })} 기준)`,
@@ -135,10 +153,12 @@ export function buildCalendarPlan(
       latest.latestTemperature ? ` · ${describeRecordShort(latest.latestTemperature)}` : ''
     }`,
     `• 마지막 성장: ${fmtWhen(latest.latestGrowth)} · ${formatGrowthDetail(profile, latest.latestGrowth)}`,
-    `• 오늘 누적: 젖병 ${bottleMl}ml, 물 ${todayStats?.waterMl ?? 0}ml(${todayStats?.waterCount ?? 0}회), 모유 ${todayStats?.breastCount ?? 0}회(${
-      todayStats?.breastMin ?? 0
-    }분), 수면 ${sleepText}, 기저귀 ${(todayStats?.peeCount ?? 0) + (todayStats?.poopCount ?? 0)}회`,
+    `• 오늘 요약: ${todayCompactSummary}`,
+    `• 어제 요약: ${yesterdayCompactSummary}`,
     `• 다음 예상: 수유 ${predictions.nextFeedDisplay ?? '-'} / 낮잠 ${predictions.nextNapDisplay ?? '-'}`,
+    '',
+    `[오늘(${todayStr}) 타임라인]`,
+    ...(todayTimelineLines.length ? todayTimelineLines.map((l) => `• ${l}`) : ['• 기록 없음']),
   ];
 
   events.push({
@@ -147,6 +167,30 @@ export function buildCalendarPlan(
     description: descLines.join('\n'),
     allDayDate: todayStr,
   });
+
+  // Complete all-day summaries for yesterday and 2 days ago so Calendar answers past-day queries in 1 hop
+  for (const pastDate of [yesterdayStr, twoDaysAgoStr]) {
+    const pastStats = dailyMap.get(pastDate);
+    if (!pastStats || pastStats.recordCount === 0) continue;
+    const pastSummaryLine = formatCompactDaySummaryLine(pastDate, pastStats);
+    const pastTimeline =
+      pastDate === yesterdayStr
+        ? yesterdayTimelineLines
+        : formatCompactDayTimelineLines(active, pastDate, profile.customSlotLabel);
+
+    events.push({
+      agisiganKey: `day_summary_${pastDate}`,
+      summary: `[요약] ${pastSummaryLine}`,
+      description: [
+        `[${profile.name} ${pastDate} 일별 요약]`,
+        pastSummaryLine,
+        '',
+        `[${pastDate} 상세 타임라인]`,
+        ...(pastTimeline.length ? pastTimeline.map((l) => `• ${l}`) : ['• 기록 없음']),
+      ].join('\n'),
+      allDayDate: pastDate,
+    });
+  }
 
   // 2. Next predicted feeding & nap (when within -30m .. +18h of now)
   const minWindow = now.getTime() - 30 * 60_000;
@@ -265,9 +309,14 @@ async function calFetch(url: string, token: string, init?: RequestInit): Promise
   return res;
 }
 
+export const AGISIGAN_CALENDAR_DESC =
+  '아기시간 앱 자동 동기화 전용 육아 캘린더 (OK Google · Gemini Live 빠른 조회용)';
+
 interface CalendarListEntry {
   id: string;
   summary?: string;
+  description?: string;
+  primary?: boolean;
 }
 
 interface CalendarEventResource {
@@ -303,12 +352,49 @@ export async function findOrCreateAgisiganCalendar(
     method: 'POST',
     body: JSON.stringify({
       summary: calendarName,
-      description: '아기시간 앱 자동 동기화 전용 육아 캘린더 (OK Google · Gemini Live 빠른 조회용)',
+      description: AGISIGAN_CALENDAR_DESC,
       timeZone: tz,
     }),
   });
   const created = (await createRes.json()) as { id: string };
   return created.id;
+}
+
+export async function cleanupDuplicateAgisiganCalendars(
+  token: string,
+  keepCalendarId?: string,
+  calendarName = '아기시간'
+): Promise<{ keepId?: string; deletedCount: number }> {
+  const listRes = await calFetch(`${CALENDAR_API}/users/me/calendarList?minAccessRole=owner`, token);
+  const listData = (await listRes.json()) as { items?: CalendarListEntry[] };
+  const matches = (listData.items ?? []).filter(
+    (c) =>
+      !c.primary &&
+      c.summary === calendarName &&
+      (!c.description || c.description.startsWith('아기시간 앱 자동 동기화'))
+  );
+  if (matches.length <= 1) {
+    return { keepId: keepCalendarId || matches[0]?.id, deletedCount: 0 };
+  }
+
+  const keepId =
+    keepCalendarId && matches.some((m) => m.id === keepCalendarId)
+      ? keepCalendarId
+      : matches[0].id;
+
+  let deletedCount = 0;
+  for (const m of matches) {
+    if (m.id === keepId) continue;
+    try {
+      await calFetch(`${CALENDAR_API}/calendars/${encodeURIComponent(m.id)}`, token, {
+        method: 'DELETE',
+      });
+      deletedCount += 1;
+    } catch {
+      // ignore if already removed
+    }
+  }
+  return { keepId, deletedCount };
 }
 
 function eventBodyFromPlan(ev: PlannedCalendarEvent) {
@@ -351,12 +437,24 @@ export async function syncAgisiganCalendar(
   schedules: ScheduleItem[],
   predictions: ParentingPrediction,
   now: Date = new Date()
-): Promise<{ calendarId: string; updatedCount: number }> {
-  const calendarId = await findOrCreateAgisiganCalendar(
-    token,
-    config.calendarId,
-    config.calendarName || '아기시간'
-  );
+): Promise<{ calendarId: string; updatedCount: number; deletedDuplicates: number }> {
+  let calendarId = 'primary';
+  let deletedDuplicates = 0;
+
+  if (config.calendarTarget !== 'primary') {
+    calendarId = await findOrCreateAgisiganCalendar(
+      token,
+      config.calendarId,
+      config.calendarName || '아기시간'
+    );
+    const cleanup = await cleanupDuplicateAgisiganCalendars(
+      token,
+      calendarId,
+      config.calendarName || '아기시간'
+    );
+    if (cleanup.keepId) calendarId = cleanup.keepId;
+    deletedDuplicates = cleanup.deletedCount;
+  }
 
   const timeMin = toRfc3339Local(subDays(now, 35));
   const timeMax = toRfc3339Local(addDays(now, 7));
@@ -401,5 +499,5 @@ export async function syncAgisiganCalendar(
     }
   }
 
-  return { calendarId, updatedCount };
+  return { calendarId, updatedCount, deletedDuplicates };
 }

@@ -58,16 +58,13 @@ export function ScheduleAiTab({
   const activeSchedules = schedules.filter((s) => !s.deletedAt);
 
   const geminiPrompts = [
-    'OK Google, 오늘 아기시간 일정 읽어줘',
-    '제미나이, 캘린더에서 마지막 목욕이 언제였는지 알려줘',
-    `@${'Google Drive'} [${profile.name}] 아기시간 지금현황 문서만 보고 마지막 목욕과 다음 수유 시간만 2문장으로 답해줘.`,
-    `@${'Google Drive'} [${profile.name}] 육아 상세기록 (최근14일) 기준으로 수유량과 낮잠 패턴 변화를 분석해줘.`,
+    `Google Tasks의 '아기시간' 목록 할 일 메모만 확인해서 마지막 목욕과 어제 수유·이유식 합계 알려줘.`,
+    `Google Tasks의 '아기시간' 목록에서 어제 밤잠을 몇 시에 잤는지 짧게 알려줘.`,
+    `OK Google, 오늘 아기시간 일정 읽어줘`,
+    `제미나이, 캘린더에서 어제 [요약] 일정 찾아서 수유·이유식·수면 요약해줘.`,
   ];
 
-  const gemInstruction = `너는 아기 "${profile.name}" 전용 육아 비서다.
-질문을 받으면 다음 우선순위로 가장 빠르게 답하라:
-1. "마지막 ~", "오늘 현황", "다음 일정" 질문 → Google Calendar의 [아기시간] 캘린더 또는 Google Drive의 "[${profile.name}] 아기시간 지금현황" 문서만 먼저 읽고 1~2문장으로 바로 답하라. (긴 상세기록 문서는 열지 말라)
-2. "최근 2주 패턴/변화/분석" 질문일 때만 "[${profile.name}] 육아 상세기록 (최근14일)" 또는 "[${profile.name}] 일별 육아 통계 (AI용)" 시트를 참고하라.`;
+  const gemInstruction = `아기 "${profile.name}" 관련 육아 질문(수유, 이유식, 물, 목욕, 수면, 기저귀, 체온, 성장 등)을 받으면 다른 드라이브 파일이나 폴더를 탐색하지 말고, Google Tasks의 '아기시간' 목록에 있는 2개의 할 일('[아기시간] ${profile.name} 지금현황 · 오늘·어제 요약', '[아기시간] ${profile.name} 최근 14일 일별 요약 · 성장') 메모만 1회 조회해서 1~2문장으로 바로 답해줘.`;
 
   const handleAddSchedule = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -211,62 +208,95 @@ export function ScheduleAiTab({
       {/* Gemini App Integration Card */}
       <div className="app-card rounded-2xl p-4 space-y-3 border-[var(--accent-lavender)]">
         <div className="flex items-start justify-between gap-2">
-          <div>
-            <h2 className="font-bold text-sm">OK Google · Gemini 라이브 · 빠른 AI 연동</h2>
-            <p className="text-xs text-[var(--text-secondary)] mt-0.5">
-              전용 <b>Google Calendar(아기시간)</b>와 초경량 <b>지금현황</b> 문서로 대기 없이 바로 조회할 수 있어요.
-            </p>
-          </div>
-          <button
-            type="button"
-            disabled={isSyncing || !syncConfig.clientId}
-            onClick={onForceUpdateAiDocs}
-            className="shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold text-white disabled:opacity-40"
-            style={{ backgroundColor: 'var(--accent-primary)' }}
-          >
-            <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
-            지금 갱신
-          </button>
+        <div>
+          <h2 className="font-bold text-sm">1홉 초고속 Gemini · Google Tasks · Calendar 연동</h2>
+          <p className="text-xs text-[var(--text-secondary)] mt-0.5">
+            <b>Google Tasks(아기시간)</b> 단 1회 조회로 4~7초 만에 바로 답하고, <b>캘린더</b>에는 최근 3일 요약이 저장됩니다.
+          </p>
         </div>
+        <button
+          type="button"
+          disabled={isSyncing || !syncConfig.clientId}
+          onClick={onForceUpdateAiDocs}
+          className="shrink-0 flex items-center gap-1 px-3 py-1.5 rounded-xl text-xs font-bold text-white disabled:opacity-40"
+          style={{ backgroundColor: 'var(--accent-primary)' }}
+        >
+          <RefreshCw size={12} className={isSyncing ? 'animate-spin' : ''} />
+          지금 갱신
+        </button>
+      </div>
 
-        {/* Dedicated Calendar Status */}
-        <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs">
-          <div className="flex items-center justify-between gap-2">
-            <span className="font-bold">
-              1) Google Calendar (OK Google / Gemini 라이브용)
-            </span>
-            {syncConfig.calendarId && (
-              <a
-                href="https://calendar.google.com/"
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 font-bold text-[var(--accent-primary)] hover:underline shrink-0"
-              >
-                캘린더 열기 <ExternalLink size={12} />
-              </a>
-            )}
-          </div>
-          {syncConfig.calendarSyncError ? (
-            <p className="text-[11px] text-amber-700 dark:text-amber-300">
-              {syncConfig.calendarSyncError}
-            </p>
-          ) : syncConfig.lastCalendarSyncAt ? (
-            <p className="text-[11px] text-[var(--text-secondary)]">
-              [{syncConfig.calendarName || '아기시간'}] 캘린더 동기화됨 ·{' '}
-              {formatElapsedKorean(syncConfig.lastCalendarSyncAt)}
-            </p>
-          ) : (
-            <p className="text-[11px] text-[var(--text-secondary)]">
-              설정 탭에서 Google 로그인하면 전용 「아기시간」 캘린더가 자동 생성·갱신됩니다.
-            </p>
+      {/* 1. Google Tasks 1-Hop Status */}
+      <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs border border-[var(--accent-lavender)]/40">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-bold text-[var(--accent-primary)]">
+            1) Google Tasks (1홉 최속 · 추천)
+          </span>
+          {syncConfig.lastTasksSyncAt && (
+            <a
+              href="https://tasks.google.com/"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 font-bold text-[var(--accent-primary)] hover:underline shrink-0"
+            >
+              Tasks 열기 <ExternalLink size={12} />
+            </a>
           )}
         </div>
+        {syncConfig.tasksSyncError ? (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300">
+            {syncConfig.tasksSyncError}
+          </p>
+        ) : syncConfig.lastTasksSyncAt ? (
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            [{syncConfig.tasksTarget === 'default' ? '기본 목록' : syncConfig.tasksListName || '아기시간'}] 할 일 2개 동기화됨 ·{' '}
+            {formatElapsedKorean(syncConfig.lastTasksSyncAt)}
+          </p>
+        ) : (
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            설정 탭에서 Google 재로그인 시 「아기시간」 할 일 목록이 자동 생성되어 1홉으로 조회됩니다.
+          </p>
+        )}
+      </div>
 
-        {/* 2-Tier Drive Docs Status */}
-        {syncConfig.aiQuickDocId || syncConfig.aiDocId ? (
-          <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs">
-            <div className="flex items-center justify-between">
-              <span className="font-bold">2) 초경량 · 상세 Drive AI 문서</span>
+      {/* 2. Dedicated Calendar Status */}
+      <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs">
+        <div className="flex items-center justify-between gap-2">
+          <span className="font-bold">
+            2) Google Calendar (오늘·어제·그저께 일별 요약)
+          </span>
+          {syncConfig.calendarId && (
+            <a
+              href="https://calendar.google.com/"
+              target="_blank"
+              rel="noreferrer"
+              className="inline-flex items-center gap-1 font-bold text-[var(--accent-primary)] hover:underline shrink-0"
+            >
+              캘린더 열기 <ExternalLink size={12} />
+            </a>
+          )}
+        </div>
+        {syncConfig.calendarSyncError ? (
+          <p className="text-[11px] text-amber-700 dark:text-amber-300">
+            {syncConfig.calendarSyncError}
+          </p>
+        ) : syncConfig.lastCalendarSyncAt ? (
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            [{syncConfig.calendarTarget === 'primary' ? '기본 캘린더' : syncConfig.calendarName || '아기시간'}] 동기화됨 ·{' '}
+            {formatElapsedKorean(syncConfig.lastCalendarSyncAt)}
+          </p>
+        ) : (
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            설정 탭에서 Google 로그인하면 전용 「아기시간」 캘린더가 자동 생성·갱신됩니다.
+          </p>
+        )}
+      </div>
+
+      {/* 3. 2-Tier Drive Docs Status */}
+      {syncConfig.aiQuickDocId || syncConfig.aiDocId ? (
+        <div className="app-subtle rounded-xl p-3 space-y-1.5 text-xs">
+          <div className="flex items-center justify-between">
+            <span className="font-bold">3) Drive AI 문서 (지금현황 · 상세14일)</span>
               <span className="text-[11px] text-[var(--text-secondary)]">
                 {syncConfig.lastAiDocSyncAt
                   ? formatElapsedKorean(syncConfig.lastAiDocSyncAt)

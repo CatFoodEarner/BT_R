@@ -41,9 +41,11 @@ export interface AccessTokenOptions {
 const TOKEN_STORAGE_KEY = 'agisigan_oauth_cache';
 const DRIVE_SCOPE_FULL = 'https://www.googleapis.com/auth/drive';
 const CALENDAR_SCOPE = 'https://www.googleapis.com/auth/calendar';
+const TASKS_SCOPE = 'https://www.googleapis.com/auth/tasks';
 const DRIVE_SCOPES = [
   DRIVE_SCOPE_FULL,
   CALENDAR_SCOPE,
+  TASKS_SCOPE,
   'https://www.googleapis.com/auth/userinfo.email',
   'https://www.googleapis.com/auth/userinfo.profile',
 ].join(' ');
@@ -53,12 +55,14 @@ let cachedToken: string | null = null;
 let tokenExpiresAt = 0;
 let grantedDriveScope = false;
 let grantedCalendarScope = false;
+let grantedTasksScope = false;
 
 interface StoredTokenCache {
   token: string;
   expiresAt: number;
   driveScope: boolean;
   calendarScope: boolean;
+  tasksScope?: boolean;
 }
 
 function hydrateTokenFromStorage(): void {
@@ -72,6 +76,7 @@ function hydrateTokenFromStorage(): void {
       tokenExpiresAt = parsed.expiresAt;
       grantedDriveScope = Boolean(parsed.driveScope);
       grantedCalendarScope = Boolean(parsed.calendarScope);
+      grantedTasksScope = Boolean(parsed.tasksScope);
     } else {
       localStorage.removeItem(TOKEN_STORAGE_KEY);
     }
@@ -137,6 +142,7 @@ export function clearCachedAccessToken(): void {
   tokenExpiresAt = 0;
   grantedDriveScope = false;
   grantedCalendarScope = false;
+  grantedTasksScope = false;
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
@@ -149,6 +155,11 @@ export function hasGrantedCalendarScope(): boolean {
   return grantedCalendarScope;
 }
 
+export function hasGrantedTasksScope(): boolean {
+  hydrateTokenFromStorage();
+  return grantedTasksScope;
+}
+
 function hasDriveScope(scopeStr?: string): boolean {
   if (!scopeStr) return true;
   return /(?:^|\s)https:\/\/www\.googleapis\.com\/auth\/drive(?:\s|$)/.test(scopeStr);
@@ -157,6 +168,11 @@ function hasDriveScope(scopeStr?: string): boolean {
 function hasCalendarScope(scopeStr?: string): boolean {
   if (!scopeStr) return true;
   return /(?:^|\s)https:\/\/www\.googleapis\.com\/auth\/calendar(?:\s|$)/.test(scopeStr);
+}
+
+function hasTasksScope(scopeStr?: string): boolean {
+  if (!scopeStr) return true;
+  return /(?:^|\s)https:\/\/www\.googleapis\.com\/auth\/tasks(?:\s|$)/.test(scopeStr);
 }
 
 function runGsiTokenRequest(
@@ -191,15 +207,18 @@ function runGsiTokenRequest(
         }
         const expiresAt = Date.now() + (resp.expires_in ?? 3600) * 1000;
         const calGranted = hasCalendarScope(resp.scope);
+        const tasksGranted = hasTasksScope(resp.scope);
         cachedToken = resp.access_token;
         tokenExpiresAt = expiresAt;
         grantedDriveScope = true;
         grantedCalendarScope = calGranted;
+        grantedTasksScope = tasksGranted;
         saveTokenToStorage({
           token: resp.access_token,
           expiresAt,
           driveScope: true,
           calendarScope: calGranted,
+          tasksScope: tasksGranted,
         });
         resolve(resp.access_token);
       },

@@ -8,7 +8,7 @@ import {
   subDays,
 } from 'date-fns';
 import { ko } from 'date-fns/locale';
-import type { BabyRecord, RecordType } from '../types/baby';
+import { RECORD_META, type BabyRecord, type RecordType } from '../types/baby';
 
 export function activeRecords(records: BabyRecord[]): BabyRecord[] {
   return records.filter((r) => !r.deletedAt);
@@ -410,6 +410,50 @@ export function formatDaySleepSessions(records: BabyRecord[], dateStr: string): 
       return `${kind} ${start}${end}${durStr ? ` ${durStr}` : ''}`;
     })
     .join(', ');
+}
+
+export function formatCompactDaySummaryLine(dateStr: string, s?: DailySummary): string {
+  const shortDate = `${parseInt(dateStr.slice(5, 7), 10)}/${parseInt(dateStr.slice(8, 10), 10)}`;
+  if (!s || s.recordCount === 0) return `${shortDate} 기록 없음`;
+  const parts: string[] = [];
+  if (s.bottleTotalMl > 0) {
+    parts.push(`젖병${s.bottleTotalMl}ml(분${s.formulaMl}/유${s.pumpedFeedingMl})`);
+  } else {
+    parts.push('젖병0');
+  }
+  if (s.breastCount > 0) parts.push(`모유${s.breastCount}회${s.breastMin}m`);
+  if (s.solidCount > 0) {
+    const amt = [s.solidMl ? `${s.solidMl}ml` : '', s.solidG ? `${s.solidG}g` : '']
+      .filter(Boolean)
+      .join('+');
+    parts.push(`이유식${s.solidCount}회${amt}`);
+  }
+  if (s.waterCount > 0) parts.push(`물${s.waterMl}ml`);
+  parts.push(`수면${formatDurationKorean(s.totalSleepMin) || '0분'}`);
+  parts.push(`소${s.peeCount}·대${s.poopCount}`);
+  if (s.bathCount > 0) parts.push(`목욕${s.bathCount}`);
+  return `${shortDate} ${parts.join(' ')}`;
+}
+
+export function formatCompactDayTimelineLines(
+  records: BabyRecord[],
+  dateStr: string,
+  customSlotLabel?: string
+): string[] {
+  const dayRecs = activeRecords(records)
+    .filter((r) => dateKey(r.startTime) === dateStr)
+    .sort((a, b) => a.startTime.localeCompare(b.startTime));
+
+  return dayRecs.map((r) => {
+    const start = format(parseISO(r.startTime), 'a h:mm', { locale: ko });
+    const end = r.endTime ? `~${format(parseISO(r.endTime), 'a h:mm', { locale: ko })}` : '';
+    const label =
+      r.type === 'custom_a' && customSlotLabel ? customSlotLabel : RECORD_META[r.type].label;
+    const desc = describeRecordShort(r);
+    const body = desc === label ? '' : desc.startsWith(label) ? desc : `${label} ${desc}`;
+    const memo = r.memo ? ` (${r.memo})` : '';
+    return `${start}${end} ${body || label}${memo}`;
+  });
 }
 
 export function extractRecentSolidTags(records: BabyRecord[], limit = 16): string[] {

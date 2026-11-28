@@ -42,12 +42,19 @@ describe('parseBabytimeText unit cases', () => {
 메모: 수면 교육 
 image: 20260602_1740_sleep_1_0.jpg
 ====================
+2026-11-28 03:10 PM
+기록 종류: 물
+물 총 양(ml): 40 (ml)
+====================
 `;
     const res = parseBabytimeText(sample, 'unit');
     expect(res.warnings).toHaveLength(0);
-    expect(res.records).toHaveLength(5);
+    expect(res.records).toHaveLength(6);
 
-    const [solid, diaper, customA, temp, nap] = res.records;
+    const [solid, diaper, customA, temp, nap, water] = res.records;
+    expect(water.type).toBe('water');
+    expect(water.amountMl).toBe(40);
+    expect(water.amountUnit).toBe('ml');
     expect(solid.type).toBe('solid');
     expect(solid.amountMl).toBe(5);
     expect(solid.amountUnit).toBe('g');

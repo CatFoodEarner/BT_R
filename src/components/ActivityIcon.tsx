@@ -3,6 +3,7 @@ import {
   Bath,
   Droplets,
   Eye,
+  GlassWater,
   HeartHandshake,
   Milk,
   Moon,
@@ -39,6 +40,8 @@ export function ActivityIcon({ type, size = 18, className = '' }: Props) {
       return <Sparkles {...props} />;
     case 'solid':
       return <Utensils {...props} />;
+    case 'water':
+      return <GlassWater {...props} />;
     case 'nap':
       return <Sun {...props} />;
     case 'night_sleep':

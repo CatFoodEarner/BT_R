@@ -22,6 +22,7 @@ const TIMELINE_TYPES: RecordType[] = [
   'pumped_feeding',
   'pumping',
   'solid',
+  'water',
   'diaper',
   'bath',
   'tummy_time',
@@ -39,6 +40,7 @@ const DEFAULT_ENABLED: RecordType[] = [
   'formula',
   'pumped_feeding',
   'solid',
+  'water',
   'diaper',
   'bath',
   'tummy_time',
@@ -63,6 +65,7 @@ const FEEDING_TYPES = new Set<RecordType>([
   'pumped_feeding',
   'pumping',
   'solid',
+  'water',
 ]);
 
 const CARE_TYPES = new Set<RecordType>([

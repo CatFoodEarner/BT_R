@@ -128,11 +128,14 @@ export function buildCalendarPlan(
     `• 마지막 이유식: ${fmtWhen(latest.latestSolid)}${
       latest.latestSolid ? ` · ${describeRecordShort(latest.latestSolid)}` : ''
     }`,
+    `• 마지막 물: ${fmtWhen(latest.latestWater)}${
+      latest.latestWater ? ` · ${describeRecordShort(latest.latestWater)}` : ''
+    }`,
     `• 마지막 체온: ${fmtWhen(latest.latestTemperature)}${
       latest.latestTemperature ? ` · ${describeRecordShort(latest.latestTemperature)}` : ''
     }`,
     `• 마지막 성장: ${fmtWhen(latest.latestGrowth)} · ${formatGrowthDetail(profile, latest.latestGrowth)}`,
-    `• 오늘 누적: 젖병 ${bottleMl}ml, 모유 ${todayStats?.breastCount ?? 0}회(${
+    `• 오늘 누적: 젖병 ${bottleMl}ml, 물 ${todayStats?.waterMl ?? 0}ml(${todayStats?.waterCount ?? 0}회), 모유 ${todayStats?.breastCount ?? 0}회(${
       todayStats?.breastMin ?? 0
     }분), 수면 ${sleepText}, 기저귀 ${(todayStats?.peeCount ?? 0) + (todayStats?.poopCount ?? 0)}회`,
     `• 다음 예상: 수유 ${predictions.nextFeedDisplay ?? '-'} / 낮잠 ${predictions.nextNapDisplay ?? '-'}`,

@@ -4,6 +4,7 @@ export type RecordType =
   | 'pumped_feeding'
   | 'pumping'
   | 'solid'
+  | 'water'
   | 'nap'
   | 'night_sleep'
   | 'diaper'
@@ -200,6 +201,15 @@ export const RECORD_META: Record<RecordType, RecordMetaInfo> = {
     bgDark: '#173022',
     category: 'feeding',
   },
+  water: {
+    type: 'water',
+    label: '물',
+    shortLabel: '물',
+    color: '#38BDF8',
+    bgLight: '#EAF7FE',
+    bgDark: '#132B3A',
+    category: 'feeding',
+  },
   nap: {
     type: 'nap',
     label: '낮잠',
@@ -323,6 +333,7 @@ export const QUICK_GRID_ORDER: RecordType[] = [
   'pumped_feeding',
   'pumping',
   'solid',
+  'water',
   'nap',
   'night_sleep',
   'diaper',

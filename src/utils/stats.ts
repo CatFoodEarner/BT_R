@@ -70,6 +70,7 @@ export interface LatestCategorySummary {
   latestPumpedFeeding?: BabyRecord;
   latestPumping?: BabyRecord;
   latestSolid?: BabyRecord;
+  latestWater?: BabyRecord;
   latestSleep?: BabyRecord;
   latestNap?: BabyRecord;
   latestNightSleep?: BabyRecord;
@@ -100,6 +101,7 @@ export function getLatestByCategory(records: BabyRecord[]): LatestCategorySummar
     latestPumpedFeeding: find((r) => r.type === 'pumped_feeding'),
     latestPumping: find((r) => r.type === 'pumping'),
     latestSolid: find((r) => r.type === 'solid'),
+    latestWater: find((r) => r.type === 'water'),
     latestSleep: find((r) => r.type === 'nap' || r.type === 'night_sleep'),
     latestNap: find((r) => r.type === 'nap'),
     latestNightSleep: find((r) => r.type === 'night_sleep'),
@@ -129,6 +131,8 @@ export interface DailySummary {
   solidCount: number;
   solidMl: number;
   solidG: number;
+  waterCount: number;
+  waterMl: number;
   napMin: number;
   nightSleepMin: number;
   totalSleepMin: number;
@@ -155,6 +159,8 @@ export function computeDailySummaries(records: BabyRecord[]): Map<string, DailyS
         solidCount: 0,
         solidMl: 0,
         solidG: 0,
+        waterCount: 0,
+        waterMl: 0,
         napMin: 0,
         nightSleepMin: 0,
         totalSleepMin: 0,
@@ -194,6 +200,10 @@ export function computeDailySummaries(records: BabyRecord[]): Map<string, DailyS
         s.solidCount += 1;
         if (r.amountUnit === 'g') s.solidG += r.amountMl ?? 0;
         else s.solidMl += r.amountMl ?? 0;
+        break;
+      case 'water':
+        s.waterCount += 1;
+        s.waterMl += r.amountMl ?? 0;
         break;
       case 'nap':
       case 'night_sleep': {
@@ -352,6 +362,8 @@ export function describeRecordShort(r: BabyRecord): string {
       const food = r.foodItems?.join(', ') ?? '';
       return [amt, food].filter(Boolean).join(' · ') || '이유식';
     }
+    case 'water':
+      return `물 ${r.amountMl ?? 0}ml`;
     case 'nap':
       return `낮잠 ${formatDurationKorean(calcDurationMin(r))}`.trim();
     case 'night_sleep':

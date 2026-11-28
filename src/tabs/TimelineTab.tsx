@@ -247,6 +247,9 @@ export function TimelineTab({ profile, records, onEditRecord }: Props) {
                 .join(' + ');
               extras.push(`이유식 ${dayStats.solidCount}회${solidAmt ? ` (${solidAmt})` : ''}`);
             }
+            if (dayStats && dayStats.waterCount > 0) {
+              extras.push(`물 ${dayStats.waterMl}ml (${dayStats.waterCount}회)`);
+            }
             if (dayStats && dayStats.bathCount > 0) extras.push(`목욕 ${dayStats.bathCount}회`);
             if (dayStats && dayStats.pumpingMl > 0) extras.push(`유축 ${dayStats.pumpingMl}ml`);
             if (dayStats && dayStats.tummyMin > 0) extras.push(`터미타임 ${dayStats.tummyMin}분`);

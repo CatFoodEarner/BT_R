@@ -100,7 +100,9 @@ export function RecordModal({
           ? '100'
           : type === 'solid'
             ? '60'
-            : ''
+            : type === 'water'
+              ? '30'
+              : ''
   );
   const [amountUnit, setAmountUnit] = useState<AmountUnit>(editingRecord?.amountUnit ?? 'ml');
   const [leftAmountMl, setLeftAmountMl] = useState<string>(
@@ -155,7 +157,9 @@ export function RecordModal({
             ? '100'
             : t === 'solid'
               ? '60'
-              : ''
+              : t === 'water'
+                ? '30'
+                : ''
     );
     setAmountUnit(editingRecord?.amountUnit ?? 'ml');
     setLeftAmountMl(editingRecord?.leftAmountMl !== undefined ? String(editingRecord.leftAmountMl) : '');
@@ -500,11 +504,13 @@ export function RecordModal({
             </div>
           )}
 
-          {/* Formula & Pumped Feeding */}
-          {(type === 'formula' || type === 'pumped_feeding') && (
+          {/* Formula, Pumped Feeding & Water */}
+          {(type === 'formula' || type === 'pumped_feeding' || type === 'water') && (
             <div className="space-y-2.5">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-[var(--text-secondary)]">수유량 (ml)</span>
+                <span className="text-xs font-semibold text-[var(--text-secondary)]">
+                  {type === 'water' ? '음수량 (ml)' : '수유량 (ml)'}
+                </span>
                 <span className="text-lg font-extrabold" style={{ color: meta.color }}>
                   {amountMl || 0} ml
                 </span>
@@ -534,7 +540,10 @@ export function RecordModal({
                 </button>
               </div>
               <div className="flex flex-wrap gap-1.5">
-                {[60, 80, 100, 120, 140, 150, 160, 180, 200].map((v) => (
+                {(type === 'water'
+                  ? [10, 20, 30, 40, 50, 60, 80, 100, 120]
+                  : [60, 80, 100, 120, 140, 150, 160, 180, 200]
+                ).map((v) => (
                   <button
                     key={v}
                     type="button"

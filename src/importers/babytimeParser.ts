@@ -96,6 +96,8 @@ function mapRecordType(rawType: string): { type: RecordType; breastSide?: Breast
       return { type: 'pumping' };
     case '이유식':
       return { type: 'solid' };
+    case '물':
+      return { type: 'water' };
     case '낮잠':
       return { type: 'nap' };
     case '밤잠':
@@ -374,7 +376,9 @@ export function parseBabytimeText(
         }
         case '분유 총 양(ml)':
         case '유축수유 총 양(ml)':
-        case '유축 총 양(ml)': {
+        case '유축 총 양(ml)':
+        case '물 총 양(ml)':
+        case '음료 총 양(ml)': {
           const { num } = parseNumberAndUnit(val);
           if (num !== undefined) {
             rec.amountMl = num;

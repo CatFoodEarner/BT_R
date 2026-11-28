@@ -207,8 +207,8 @@ export function HomeTab({
       </div>
 
       {/* Today's Cumulative Strip */}
-      <div className="app-card rounded-2xl p-3.5">
-        <div className="text-xs font-bold text-[var(--text-secondary)] mb-2">
+      <div className="app-card rounded-2xl p-3.5 space-y-2">
+        <div className="text-xs font-bold text-[var(--text-secondary)]">
           오늘 ({todayStr}) 누적
         </div>
         <div className="grid grid-cols-4 gap-2 text-center">
@@ -237,6 +237,26 @@ export function HomeTab({
             </div>
           </div>
         </div>
+        {todayStats &&
+          (todayStats.waterCount > 0 || todayStats.solidCount > 0 || todayStats.bathCount > 0) && (
+            <div className="text-[11px] text-[var(--text-secondary)] px-1 font-medium flex flex-wrap gap-x-2.5">
+              {todayStats.waterCount > 0 && (
+                <span className="text-sky-600 dark:text-sky-300 font-bold">
+                  물 {todayStats.waterMl}ml ({todayStats.waterCount}회)
+                </span>
+              )}
+              {todayStats.solidCount > 0 && (
+                <span>
+                  이유식 {todayStats.solidCount}회 (
+                  {[todayStats.solidMl ? `${todayStats.solidMl}ml` : '', todayStats.solidG ? `${todayStats.solidG}g` : '']
+                    .filter(Boolean)
+                    .join(' + ')}
+                  )
+                </span>
+              )}
+              {todayStats.bathCount > 0 && <span>목욕 {todayStats.bathCount}회</span>}
+            </div>
+          )}
       </div>
 
       {/* Today's / Recent Records */}

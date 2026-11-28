@@ -105,6 +105,11 @@ export function buildAiSummaryHtml(
       extra: latest.latestSolid ? describeRecordShort(latest.latestSolid) : undefined,
     },
     {
+      label: '마지막 물',
+      rec: latest.latestWater,
+      extra: latest.latestWater ? describeRecordShort(latest.latestWater) : undefined,
+    },
+    {
       label: '마지막 낮잠',
       rec: latest.latestNap,
       extra: latest.latestNap ? describeRecordShort(latest.latestNap) : undefined,
@@ -308,6 +313,7 @@ export function buildAiSummaryHtml(
 <h2>2. 오늘(${todayKey}) 누적 요약 및 예정 육아 일정</h2>
 <ul>
   <li><b>오늘 젖병 수유량:</b> ${todayStats?.bottleTotalMl ?? 0} ml (분유 ${todayStats?.formulaMl ?? 0}ml + 유축수유 ${todayStats?.pumpedFeedingMl ?? 0}ml)</li>
+  <li><b>오늘 물 섭취량:</b> ${todayStats?.waterMl ?? 0} ml (${todayStats?.waterCount ?? 0}회)</li>
   <li><b>오늘 모유 수유:</b> ${todayStats?.breastCount ?? 0}회 (총 ${todayStats?.breastMin ?? 0}분)</li>
   <li><b>오늘 수면:</b> 총 ${formatDurationKorean(todayStats?.totalSleepMin ?? 0) || '0분'} (낮잠 ${formatDurationKorean(todayStats?.napMin ?? 0) || '0분'}, 밤잠 ${formatDurationKorean(todayStats?.nightSleepMin ?? 0) || '0분'})</li>
   <li><b>오늘 기저귀:</b> 소변 ${todayStats?.peeCount ?? 0}회, 대변 ${todayStats?.poopCount ?? 0}회</li>
@@ -443,12 +449,13 @@ export function buildAiQuickSnapshotHtml(
       : undefined
   )}
   ${fmtLine('마지막 이유식', latest.latestSolid)}
+  ${fmtLine('마지막 물', latest.latestWater)}
   ${fmtLine('마지막 체온', latest.latestTemperature)}
   ${fmtLine(`마지막 ${profile.customSlotLabel || '안약'}`, latest.latestCustomA)}
   ${fmtLine('마지막 성장', latest.latestGrowth, growthDetail)}
 </ul>
 <p>
-  <b>오늘(${todayKey}) 누적:</b> 젖병 ${todayStats?.bottleTotalMl ?? 0}ml, 모유 ${
+  <b>오늘(${todayKey}) 누적:</b> 젖병 ${todayStats?.bottleTotalMl ?? 0}ml, 물 ${todayStats?.waterMl ?? 0}ml(${todayStats?.waterCount ?? 0}회), 모유 ${
     todayStats?.breastCount ?? 0
   }회(${todayStats?.breastMin ?? 0}분), 수면 ${
     formatDurationKorean(todayStats?.totalSleepMin ?? 0) || '0분'
@@ -486,6 +493,8 @@ export function buildDailyStatsCsv(records: BabyRecord[]): string {
     '이유식횟수',
     '이유식(ml)',
     '이유식(g)',
+    '물횟수',
+    '물(ml)',
     '낮잠(분)',
     '밤잠(분)',
     '총수면(분)',
@@ -509,6 +518,8 @@ export function buildDailyStatsCsv(records: BabyRecord[]): string {
       s.solidCount,
       s.solidMl,
       s.solidG,
+      s.waterCount,
+      s.waterMl,
       s.napMin,
       s.nightSleepMin,
       s.totalSleepMin,
@@ -547,6 +558,7 @@ export function buildAiTextContext(
     ['모유', latest.latestBreast],
     ['분유', latest.latestFormula],
     ['이유식', latest.latestSolid],
+    ['물', latest.latestWater],
     ['낮잠', latest.latestNap],
     ['밤잠', latest.latestNightSleep],
     ['기저귀', latest.latestDiaper],

@@ -16,6 +16,7 @@ import {
   computeDailySummaries,
   dateKey,
   describeRecordShort,
+  formatDaySleepSessions,
   formatDurationKorean,
   formatElapsedKorean,
   getLatestByCategory,
@@ -354,11 +355,14 @@ export function buildAiQuickSnapshotHtml(
   const daysOld = babyDaysOld(profile.birthDate, now);
   const dailyMap = computeDailySummaries(active);
   const todayKey = format(now, 'yyyy-MM-dd');
+  const yesterdayKey = format(subDays(now, 1), 'yyyy-MM-dd');
   const todayStats = dailyMap.get(todayKey);
 
   const fmtLine = (label: string, rec?: BabyRecord, extra?: string) => {
     if (!rec) return `<li><b>${escapeHtml(label)}:</b> 기록 없음</li>`;
-    const when = fmtFullKorean(rec.startTime);
+    const when = rec.endTime
+      ? `${fmtFullKorean(rec.startTime)} ~ ${fmtShortTime(rec.endTime)}`
+      : fmtFullKorean(rec.startTime);
     const elapsed = formatElapsedKorean(rec.startTime, now);
     const detail = extra || describeRecordShort(rec);
     return `<li><b>${escapeHtml(label)}:</b> ${escapeHtml(when)} (${escapeHtml(
@@ -452,6 +456,10 @@ export function buildAiQuickSnapshotHtml(
   <b>다음 수유 예상:</b> ${escapeHtml(predictions.nextFeedDisplay ?? '데이터 부족')} · <b>다음 낮잠 예상:</b> ${escapeHtml(
     predictions.nextNapDisplay ?? '데이터 부족'
   )}
+</p>
+<p>
+  <b>어제(${yesterdayKey}) 수면:</b> ${escapeHtml(formatDaySleepSessions(active, yesterdayKey))}<br/>
+  <b>오늘(${todayKey}) 수면:</b> ${escapeHtml(formatDaySleepSessions(active, todayKey))}
 </p>
 ${
   activeSchedules.length > 0

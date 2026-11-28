@@ -14,6 +14,7 @@ import {
   activeRecords,
   computeDailySummaries,
   describeRecordShort,
+  formatDaySleepSessions,
   formatDurationKorean,
   formatElapsedKorean,
   getLatestByCategory,
@@ -75,6 +76,7 @@ export function buildCalendarPlan(
   const latest = getLatestByCategory(active);
   const dailyMap = computeDailySummaries(active);
   const todayStr = format(now, 'yyyy-MM-dd');
+  const yesterdayStr = format(subDays(now, 1), 'yyyy-MM-dd');
   const todayStats = dailyMap.get(todayStr);
 
   const events: PlannedCalendarEvent[] = [];
@@ -88,11 +90,13 @@ export function buildCalendarPlan(
 
   const fmtWhen = (rec?: BabyRecord) =>
     rec
-      ? `${format(parseISO(rec.startTime), 'M/d(EEE) a h:mm', { locale: ko })} (${formatElapsedKorean(
-          rec.startTime,
-          now
-        )})`
+      ? `${format(parseISO(rec.startTime), 'M/d(EEE) a h:mm', { locale: ko })}${
+          rec.endTime ? ` ~ ${format(parseISO(rec.endTime), 'a h:mm', { locale: ko })}` : ''
+        } (${formatElapsedKorean(rec.startTime, now)})`
       : '기록 없음';
+
+  const yesterdaySleeps = formatDaySleepSessions(active, yesterdayStr);
+  const todaySleeps = formatDaySleepSessions(active, todayStr);
 
   const descLines = [
     `[${profile.name} 아기시간 지금현황] (${format(now, 'M/d a h:mm', { locale: ko })} 기준)`,
@@ -104,9 +108,14 @@ export function buildCalendarPlan(
         ? ` (다음 모유: ${predictions.recommendedBreastSide === 'left' ? '왼쪽' : '오른쪽'})`
         : ''
     }`,
-    `• 마지막 수면: ${fmtWhen(latest.latestSleep)}${
-      latest.latestSleep ? ` · ${describeRecordShort(latest.latestSleep)}` : ''
+    `• 마지막 밤잠: ${fmtWhen(latest.latestNightSleep)}${
+      latest.latestNightSleep ? ` · ${describeRecordShort(latest.latestNightSleep)}` : ''
     }`,
+    `• 마지막 낮잠: ${fmtWhen(latest.latestNap)}${
+      latest.latestNap ? ` · ${describeRecordShort(latest.latestNap)}` : ''
+    }`,
+    `• 어제(${yesterdayStr}) 수면: ${yesterdaySleeps}`,
+    `• 오늘(${todayStr}) 수면: ${todaySleeps}`,
     `• 마지막 기저귀: ${fmtWhen(latest.latestDiaper)}${
       latest.latestDiaper ? ` · ${describeRecordShort(latest.latestDiaper)}` : ''
     }${
@@ -170,12 +179,17 @@ export function buildCalendarPlan(
     }
   }
 
-  // 3. Recent milestone/care events (last 30 days, max 20 newest) so OK Google finds exact dates fast
+  // 3. Recent milestone/care events (last 30 days, max 20) + recent 7 days of night_sleep (max 14)
   const cutoffStr = format(subDays(now, 30), "yyyy-MM-dd'T'00:00:00");
+  const sleepCutoffStr = format(subDays(now, 7), "yyyy-MM-dd'T'00:00:00");
   const milestoneTypes = new Set(['bath', 'temperature', 'growth', 'medication', 'custom_a']);
-  const milestones = active
+  const careMilestones = active
     .filter((r) => milestoneTypes.has(r.type) && r.startTime >= cutoffStr)
     .slice(0, 20);
+  const recentNightSleeps = active
+    .filter((r) => r.type === 'night_sleep' && r.startTime >= sleepCutoffStr)
+    .slice(0, 14);
+  const milestones = [...careMilestones, ...recentNightSleeps];
 
   for (const r of milestones) {
     const start = parseISO(r.startTime);

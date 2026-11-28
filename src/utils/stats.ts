@@ -382,6 +382,24 @@ export function describeRecordShort(r: BabyRecord): string {
   }
 }
 
+export function formatDaySleepSessions(records: BabyRecord[], dateStr: string): string {
+  const sessions = activeRecords(records)
+    .filter((r) => (r.type === 'night_sleep' || r.type === 'nap') && dateKey(r.startTime) === dateStr)
+    .sort((a, b) => a.startTime.localeCompare(b.startTime));
+  if (sessions.length === 0) return '기록 없음';
+
+  return sessions
+    .map((r) => {
+      const kind = r.type === 'night_sleep' ? '밤잠' : '낮잠';
+      const start = format(parseISO(r.startTime), 'a h:mm', { locale: ko });
+      const end = r.endTime ? ` ~ ${format(parseISO(r.endTime), 'M/d a h:mm', { locale: ko })}` : '';
+      const dur = calcDurationMin(r);
+      const durStr = dur > 0 ? `(${formatDurationKorean(dur)})` : '';
+      return `${kind} ${start}${end}${durStr ? ` ${durStr}` : ''}`;
+    })
+    .join(', ');
+}
+
 export function extractRecentSolidTags(records: BabyRecord[], limit = 16): string[] {
   const counts = new Map<string, number>();
   for (const r of activeRecords(records)) {

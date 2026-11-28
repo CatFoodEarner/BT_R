@@ -98,7 +98,23 @@ describe('AI Doc & CSV generator', () => {
 
   it('generates structured Korean Google Doc HTML and CSV from synthetic records', () => {
     const syntheticRecords: BabyRecord[] = [
+      makeRec({
+        id: 'ns1',
+        type: 'night_sleep',
+        startTime: '2026-11-27T21:15:00',
+        endTime: '2026-11-28T06:30:00',
+        durationMin: 555,
+        amountMl: undefined,
+      }),
       makeRec({ id: 'f1', type: 'formula', startTime: '2026-11-28T09:00:00', amountMl: 150 }),
+      makeRec({
+        id: 'nap1',
+        type: 'nap',
+        startTime: '2026-11-28T14:00:00',
+        endTime: '2026-11-28T15:00:00',
+        durationMin: 60,
+        amountMl: undefined,
+      }),
       makeRec({ id: 'b1', type: 'bath', startTime: '2026-11-27T19:30:00', amountMl: undefined }),
       makeRec({
         id: 'd1',
@@ -131,7 +147,9 @@ describe('AI Doc & CSV generator', () => {
     );
     expect(quickHtml).toContain('아기시간 지금현황');
     expect(quickHtml).toContain('마지막 목욕');
-    expect(quickHtml.length).toBeLessThan(4000);
+    expect(quickHtml).toContain('오후 9:15');
+    expect(quickHtml).toContain('오전 6:30');
+    expect(quickHtml.length).toBeLessThan(4500);
 
     const calEvents = buildCalendarPlan(
       profile,
@@ -140,7 +158,12 @@ describe('AI Doc & CSV generator', () => {
       predictions,
       now
     );
-    expect(calEvents.some((e) => e.agisiganKey === 'today_snapshot')).toBe(true);
+    const snapshotEv = calEvents.find((e) => e.agisiganKey === 'today_snapshot');
+    expect(snapshotEv).toBeDefined();
+    expect(snapshotEv!.description).toContain('오후 9:15');
+    expect(calEvents.some((e) => e.agisiganKey === 'rec_ns1' && e.summary.includes('밤잠'))).toBe(
+      true
+    );
     expect(calEvents.some((e) => e.agisiganKey === 'rec_b1' && e.summary.includes('목욕'))).toBe(
       true
     );

@@ -525,6 +525,26 @@ export async function syncAgisiganCalendar(
 const SLEEP_EVENT_TYPES = new Set(['nap', 'night_sleep']);
 const DURATION_EVENT_TYPES = new Set(['tummy_time', 'play', 'breast', 'pumping']);
 
+function extractCalendarLocalWallClock(
+  dateTimeStr: string
+): { dateSpaceTime: string; isoMinute: string } | null {
+  const offsetMatch = dateTimeStr
+    .trim()
+    .match(/^(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2})(?::\d{2}(?:\.\d+)?)?[+-]\d{2}:\d{2}$/);
+  if (offsetMatch) {
+    return {
+      dateSpaceTime: `${offsetMatch[1]} ${offsetMatch[2]}`,
+      isoMinute: `${offsetMatch[1]}T${offsetMatch[2]}:00`,
+    };
+  }
+  const dt = new Date(dateTimeStr);
+  if (Number.isNaN(dt.getTime())) return null;
+  return {
+    dateSpaceTime: format(dt, 'yyyy-MM-dd HH:mm'),
+    isoMinute: format(dt, "yyyy-MM-dd'T'HH:mm:00"),
+  };
+}
+
 export function parseCalendarInboxEvent(
   ev: CalendarEventResource,
   profile: BabyProfile,
@@ -548,9 +568,9 @@ export function parseCalendarInboxEvent(
   let syntheticTitle = rawSummary;
   if (!startsWithExplicitTime) {
     if (ev.start?.dateTime) {
-      const startDt = new Date(ev.start.dateTime);
-      if (!Number.isNaN(startDt.getTime())) {
-        syntheticTitle = `[${prefix}] ${format(startDt, 'yyyy-MM-dd HH:mm')} | ${body}`;
+      const wall = extractCalendarLocalWallClock(ev.start.dateTime);
+      if (wall) {
+        syntheticTitle = `[${prefix}] ${wall.dateSpaceTime} | ${body}`;
       }
     } else if (ev.start?.date) {
       let fallbackTime = format(now, 'HH:mm');
@@ -600,8 +620,11 @@ export function parseCalendarInboxEvent(
 
       if (SLEEP_EVENT_TYPES.has(parsed.type)) {
         if (!parsed.endTime && !isStartOnly && diffMin >= 5) {
-          parsed.endTime = format(new Date(endMs), "yyyy-MM-dd'T'HH:mm:00");
-          parsed.durationMin = diffMin;
+          const endWall = extractCalendarLocalWallClock(ev.end.dateTime);
+          if (endWall) {
+            parsed.endTime = endWall.isoMinute;
+            parsed.durationMin = diffMin;
+          }
         }
       } else if (DURATION_EVENT_TYPES.has(parsed.type)) {
         if (

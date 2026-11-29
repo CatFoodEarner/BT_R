@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { format } from 'date-fns';
-import { Camera, Play, Trash2, X } from 'lucide-react';
+import { Camera, Play, Sun, Trash2, X } from 'lucide-react';
 import { db, deleteRecord, saveRecord, upsertLiveTimer } from '../db/database';
 import {
   type AmountUnit,
@@ -29,6 +29,14 @@ interface Props {
 function toDatetimeLocal(iso?: string): string {
   if (!iso) return format(new Date(), "yyyy-MM-dd'T'HH:mm");
   return iso.slice(0, 16);
+}
+
+function formatDurationKo(totalMin: number): string {
+  const hours = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  if (hours > 0 && mins > 0) return `${hours}시간 ${mins}분`;
+  if (hours > 0) return `${hours}시간`;
+  return `${mins}분`;
 }
 
 function compressImageToDataUrl(file: File): Promise<string> {
@@ -186,6 +194,21 @@ export function RecordModal({
 
   if (!open) return null;
 
+  const isSleep = type === 'nap' || type === 'night_sleep';
+
+  const computedEndDiffMin =
+    hasEnd && startLocal && endLocal
+      ? Math.round(
+          (new Date(`${endLocal}:00`).getTime() - new Date(`${startLocal}:00`).getTime()) / 60000
+        )
+      : null;
+
+  const handleSetEndNow = () => {
+    setHasEnd(true);
+    setEndLocal(toDatetimeLocal());
+    setDurationMin('');
+  };
+
   const supportsTimer =
     !editingRecord &&
     (type === 'breast' ||
@@ -238,12 +261,10 @@ export function RecordModal({
 
     if (hasEnd && endLocal) {
       endIso = `${endLocal}:00`;
-      if (durNum === undefined) {
-        const diff = Math.round(
-          (new Date(endIso).getTime() - new Date(startIso).getTime()) / 60000
-        );
-        if (diff >= 0) durNum = diff;
-      }
+      const diff = Math.round(
+        (new Date(endIso).getTime() - new Date(startIso).getTime()) / 60000
+      );
+      if (diff >= 0) durNum = diff;
     }
 
     // Auto sum pumping left+right amounts if total omitted
@@ -393,10 +414,49 @@ export function RecordModal({
         )}
 
         <form onSubmit={handleSave} className="space-y-4">
+          {isSleep && (
+            <div className="p-3 rounded-2xl app-subtle flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-[var(--text-secondary)]">
+                  수면 종료 입력
+                </p>
+                {hasEnd && endLocal ? (
+                  <p className="text-[11px] font-medium text-[var(--text-primary)] truncate">
+                    기상 시각: {endLocal.slice(11, 16)}
+                    {computedEndDiffMin !== null && computedEndDiffMin >= 0
+                      ? ` · 총 ${formatDurationKo(computedEndDiffMin)}`
+                      : ''}
+                  </p>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-secondary)]">
+                    누르면 종료 시각을 현재로 채웁니다
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={handleSetEndNow}
+                className="shrink-0 flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold text-white shadow-sm active:scale-[0.98] transition"
+                style={{ backgroundColor: meta.color }}
+              >
+                <Sun size={14} /> 지금 일어났어요
+              </button>
+            </div>
+          )}
+
           {/* Time selection */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-            <label className="block space-y-1">
-              <span className="text-xs font-semibold text-[var(--text-secondary)]">시작 시각</span>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-semibold text-[var(--text-secondary)]">시작 시각</span>
+                <button
+                  type="button"
+                  onClick={() => setStartLocal(toDatetimeLocal())}
+                  className="px-2 py-0.5 rounded-md text-[11px] font-semibold app-subtle border border-[var(--border-subtle)] hover:opacity-80"
+                >
+                  지금
+                </button>
+              </div>
               <input
                 type="datetime-local"
                 value={startLocal}
@@ -404,30 +464,61 @@ export function RecordModal({
                 className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-sm"
                 required
               />
-            </label>
+            </div>
 
             <div className="space-y-1">
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[var(--text-secondary)]">
                   종료 / 소요시간
                 </span>
-                <label className="flex items-center gap-1 text-xs cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={hasEnd}
-                    onChange={(e) => setHasEnd(e.target.checked)}
-                    className="accent-[var(--accent-primary)]"
-                  />
-                  종료 시각 입력
-                </label>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleSetEndNow}
+                    className="px-2 py-0.5 rounded-md text-[11px] font-semibold text-white hover:opacity-90"
+                    style={{ backgroundColor: meta.color }}
+                  >
+                    지금
+                  </button>
+                  <label className="flex items-center gap-1 text-xs cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={hasEnd}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setHasEnd(checked);
+                        if (checked && !editingRecord?.endTime && !hasEnd) {
+                          setEndLocal(toDatetimeLocal());
+                        }
+                      }}
+                      className="accent-[var(--accent-primary)]"
+                    />
+                    종료 시각
+                  </label>
+                </div>
               </div>
               {hasEnd ? (
-                <input
-                  type="datetime-local"
-                  value={endLocal}
-                  onChange={(e) => setEndLocal(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-sm"
-                />
+                <>
+                  <input
+                    type="datetime-local"
+                    value={endLocal}
+                    onChange={(e) => setEndLocal(e.target.value)}
+                    className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-sm"
+                  />
+                  {computedEndDiffMin !== null && !Number.isNaN(computedEndDiffMin) && (
+                    <p
+                      className={`text-[11px] font-medium ${
+                        computedEndDiffMin < 0
+                          ? 'text-amber-600 dark:text-amber-400'
+                          : 'text-[var(--text-secondary)]'
+                      }`}
+                    >
+                      {computedEndDiffMin >= 0
+                        ? `총 ${formatDurationKo(computedEndDiffMin)}`
+                        : '종료 시각이 시작 시각보다 빠릅니다'}
+                    </p>
+                  )}
+                </>
               ) : (
                 <div className="flex items-center gap-1.5">
                   <input

@@ -18,7 +18,11 @@ import {
 } from './aiDocGenerator';
 import {
   cleanupDuplicateAgisiganCalendars,
+  deleteCalendarInboxEvents,
+  fetchCalendarInboxSnapshot,
+  ingestCalendarInboxEvents,
   syncAgisiganCalendar,
+  type CalendarInboxTarget,
 } from './calendarSync';
 import {
   downloadFileBlob,
@@ -123,6 +127,7 @@ export interface SyncProgressResult {
   aiDocUpdated: boolean;
   aiDocLink?: string;
   ingestedFromTasks?: number;
+  ingestedFromCalendar?: number;
 }
 
 function currentMonthKey(now = new Date()): string {
@@ -329,7 +334,39 @@ async function runSyncWithDriveInternal(opts?: {
 
   let profile = await getDefaultProfile();
 
-  // 1.5. Ingest Gemini voice/inbox records from Google Tasks ('[기록]' / '[입력]') before pushing to Drive
+  // 1.5. Ingest Gemini inbox records from Google Calendar & Google Tasks ('[기록]' / '[입력]') before pushing to Drive
+  let calendarId = config.calendarId;
+  let lastCalendarSyncAt = config.lastCalendarSyncAt;
+  let calendarSyncError: string | undefined;
+  let calendarCleanupTargets: CalendarInboxTarget[] = [];
+  let ingestedFromCalendar = 0;
+
+  if (config.calendarSyncEnabled !== false && hasGrantedCalendarScope()) {
+    try {
+      const calSnapshot = await fetchCalendarInboxSnapshot(token, config);
+      if (config.calendarTarget !== 'primary') {
+        calendarId = calSnapshot.primaryCalendarId;
+      }
+      const calIngest = ingestCalendarInboxEvents(
+        calSnapshot,
+        mergedAll,
+        profile,
+        config.caregiverName || config.caregiverId
+      );
+      calendarCleanupTargets = calIngest.cleanupTargets;
+      if (calIngest.newRecords.length > 0) {
+        mergedAll = mergeRecordsLWW(mergedAll, calIngest.newRecords);
+        await db.records.bulkPut(calIngest.newRecords);
+        await markMonthsDirty(
+          Array.from(new Set(calIngest.newRecords.map((r) => monthKeyFromIso(r.startTime))))
+        );
+        ingestedFromCalendar = calIngest.newRecords.length;
+      }
+    } catch (err) {
+      calendarSyncError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   let prefetchedTasks: TasksSnapshot | undefined;
   let tasksCleanupTargets: TasksCleanupTarget[] = [];
   let ingestedFromTasks = 0;
@@ -546,6 +583,7 @@ async function runSyncWithDriveInternal(opts?: {
     pushedMonths.length > 0 ||
     incomingRecords.length > 0 ||
     ingestedFromTasks > 0 ||
+    ingestedFromCalendar > 0 ||
     dirtySchedules ||
     !aiDocId ||
     !aiQuickDocId;
@@ -633,24 +671,30 @@ async function runSyncWithDriveInternal(opts?: {
     aiDocUpdated = true;
   }
 
-  // 8. Sync dedicated (or primary) Google Calendar for OK Google / Gemini Live queries
-  let calendarId = config.calendarId;
-  let lastCalendarSyncAt = config.lastCalendarSyncAt;
-  let calendarSyncError: string | undefined;
-
-  if (config.calendarSyncEnabled !== false && (shouldUpdateAi || !lastCalendarSyncAt)) {
+  // 8. Sync dedicated (or primary) Google Calendar for OK Google / Gemini Live queries & clean up ingested inbox events
+  if (
+    config.calendarSyncEnabled !== false &&
+    (shouldUpdateAi || !lastCalendarSyncAt || calendarCleanupTargets.length > 0)
+  ) {
     if (hasGrantedCalendarScope()) {
       try {
-        const calRes = await syncAgisiganCalendar(
-          token,
-          config,
-          profile,
-          mergedAll,
-          mergedScheds,
-          predictions
-        );
-        calendarId = calRes.calendarId;
+        if (shouldUpdateAi || !lastCalendarSyncAt) {
+          const calRes = await syncAgisiganCalendar(
+            token,
+            config,
+            profile,
+            mergedAll,
+            mergedScheds,
+            predictions
+          );
+          calendarId = calRes.calendarId;
+        }
+        // Only delete inbox events after Drive push (Step 2) and Calendar summary upsert succeeded
+        if (calendarCleanupTargets.length > 0) {
+          await deleteCalendarInboxEvents(token, calendarCleanupTargets);
+        }
         lastCalendarSyncAt = new Date().toISOString();
+        calendarSyncError = undefined;
       } catch (err) {
         calendarSyncError = err instanceof Error ? err.message : String(err);
       }
@@ -719,5 +763,6 @@ async function runSyncWithDriveInternal(opts?: {
     aiDocUpdated,
     aiDocLink,
     ingestedFromTasks,
+    ingestedFromCalendar,
   };
 }

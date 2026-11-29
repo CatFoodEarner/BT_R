@@ -21,6 +21,7 @@ import {
   formatElapsedKorean,
   getLatestByCategory,
 } from '../utils/stats';
+import { parseTaskInboxItem, recordContentKey } from './tasksSync';
 
 export interface PlannedCalendarEvent {
   agisiganKey: string;
@@ -319,13 +320,32 @@ interface CalendarListEntry {
   primary?: boolean;
 }
 
-interface CalendarEventResource {
+export interface CalendarEventResource {
   id: string;
+  status?: string;
+  updated?: string;
   summary?: string;
   description?: string;
   start?: { date?: string; dateTime?: string };
   end?: { date?: string; dateTime?: string };
   extendedProperties?: { private?: Record<string, string> };
+}
+
+export interface CalendarInboxTarget {
+  calendarId: string;
+  eventId: string;
+}
+
+export interface CalendarInboxSnapshot {
+  primaryCalendarId: string;
+  dedicatedEvents: CalendarEventResource[];
+  primaryEvents?: CalendarEventResource[];
+}
+
+export interface CalendarInboxIngestResult {
+  newRecords: BabyRecord[];
+  cleanupTargets: CalendarInboxTarget[];
+  skippedEvents: string[];
 }
 
 export async function findOrCreateAgisiganCalendar(
@@ -500,4 +520,238 @@ export async function syncAgisiganCalendar(
   }
 
   return { calendarId, updatedCount, deletedDuplicates };
+}
+
+const SLEEP_EVENT_TYPES = new Set(['nap', 'night_sleep']);
+const DURATION_EVENT_TYPES = new Set(['tummy_time', 'play', 'breast', 'pumping']);
+
+export function parseCalendarInboxEvent(
+  ev: CalendarEventResource,
+  profile: BabyProfile,
+  caregiverAuthor: string,
+  now: Date = new Date()
+): BabyRecord | null {
+  if (ev.status === 'cancelled') return null;
+  if (ev.extendedProperties?.private?.agisiganKey) return null;
+
+  const rawSummary = (ev.summary ?? '').trim();
+  const prefixMatch = rawSummary.match(/^\[(기록|입력)\]\s*(.+)$/);
+  if (!prefixMatch) return null;
+
+  const prefix = prefixMatch[1];
+  const body = prefixMatch[2].trim();
+  if (!body) return null;
+
+  const startsWithExplicitTime =
+    /^\d{4}[-./]\d{1,2}[-./]\d{1,2}\s+\d{1,2}:\d{2}/.test(body) || /^\d{1,2}:\d{2}/.test(body);
+
+  let syntheticTitle = rawSummary;
+  if (!startsWithExplicitTime) {
+    if (ev.start?.dateTime) {
+      const startDt = new Date(ev.start.dateTime);
+      if (!Number.isNaN(startDt.getTime())) {
+        syntheticTitle = `[${prefix}] ${format(startDt, 'yyyy-MM-dd HH:mm')} | ${body}`;
+      }
+    } else if (ev.start?.date) {
+      let fallbackTime = format(now, 'HH:mm');
+      if (ev.updated) {
+        const upDt = new Date(ev.updated);
+        if (!Number.isNaN(upDt.getTime())) {
+          fallbackTime = format(upDt, 'HH:mm');
+        }
+      }
+      syntheticTitle = `[${prefix}] ${ev.start.date} ${fallbackTime} | ${body}`;
+    }
+  }
+
+  const parsed = parseTaskInboxItem(
+    {
+      id: ev.id,
+      title: syntheticTitle,
+      notes: ev.description,
+      updated: ev.updated,
+    },
+    profile,
+    caregiverAuthor,
+    now
+  );
+  if (!parsed) return null;
+
+  // Deterministic Google Calendar identity
+  const deterministicUpdated =
+    ev.updated && !Number.isNaN(new Date(ev.updated).getTime())
+      ? new Date(ev.updated).toISOString()
+      : new Date(parsed.startTime).toISOString();
+
+  parsed.id = `gcal_${ev.id}`;
+  parsed.importHash = `gcal:${ev.id}`;
+  parsed.createdAt = deterministicUpdated;
+  parsed.updatedAt = deterministicUpdated;
+
+  // Map structured Google Calendar end dateTime ONLY for duration activities
+  if (ev.start?.dateTime && ev.end?.dateTime) {
+    const startMs = Date.parse(ev.start.dateTime);
+    const endMs = Date.parse(ev.end.dateTime);
+    if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs) {
+      const diffMin = Math.round((endMs - startMs) / 60000);
+      const rawCombined = `${rawSummary} ${ev.description ?? ''}`.trim();
+      const isStartOnly =
+        /(?:시작|진행중|잠듬)\s*$/.test(rawSummary) || /시작만/.test(rawCombined);
+
+      if (SLEEP_EVENT_TYPES.has(parsed.type)) {
+        if (!parsed.endTime && !isStartOnly && diffMin >= 5) {
+          parsed.endTime = format(new Date(endMs), "yyyy-MM-dd'T'HH:mm:00");
+          parsed.durationMin = diffMin;
+        }
+      } else if (DURATION_EVENT_TYPES.has(parsed.type)) {
+        if (
+          parsed.durationMin === undefined &&
+          diffMin >= 1 &&
+          diffMin <= 180 &&
+          diffMin !== 60 &&
+          diffMin !== 10
+        ) {
+          parsed.durationMin = diffMin;
+        }
+      }
+    }
+  }
+
+  return parsed;
+}
+
+export function ingestCalendarInboxEvents(
+  snapshot: CalendarInboxSnapshot,
+  existingRecords: BabyRecord[],
+  profile: BabyProfile,
+  caregiverAuthor: string,
+  now: Date = new Date()
+): CalendarInboxIngestResult {
+  // Gate 1: include tombstones (deletedAt) so deleted gcal records never resurrect
+  const existingIdSet = new Set<string>();
+  const existingHashSet = new Set<string>();
+  // Gate 2: active content signatures to deduplicate across primary & dedicated calendars
+  const activeContentKeys = new Set<string>();
+
+  for (const r of existingRecords) {
+    existingIdSet.add(r.id);
+    if (r.importHash) existingHashSet.add(r.importHash);
+    if (!r.deletedAt) activeContentKeys.add(recordContentKey(r));
+  }
+
+  const newRecords: BabyRecord[] = [];
+  const cleanupTargets: CalendarInboxTarget[] = [];
+  const skippedEvents: string[] = [];
+
+  const scanBucket = (calendarId: string, events: CalendarEventResource[]) => {
+    for (const ev of events) {
+      if (ev.status === 'cancelled') continue;
+      if (ev.extendedProperties?.private?.agisiganKey) continue;
+      const summary = (ev.summary ?? '').trim();
+      if (!/^\[(기록|입력)\]/.test(summary)) continue;
+
+      const gcalId = `gcal_${ev.id}`;
+      const gcalHash = `gcal:${ev.id}`;
+      if (existingIdSet.has(gcalId) || existingHashSet.has(gcalHash)) {
+        cleanupTargets.push({ calendarId, eventId: ev.id });
+        continue;
+      }
+
+      const parsed = parseCalendarInboxEvent(ev, profile, caregiverAuthor, now);
+      if (!parsed) {
+        skippedEvents.push(summary);
+        continue;
+      }
+
+      const contentKey = recordContentKey(parsed);
+      if (activeContentKeys.has(contentKey)) {
+        cleanupTargets.push({ calendarId, eventId: ev.id });
+        continue;
+      }
+
+      existingIdSet.add(parsed.id);
+      if (parsed.importHash) existingHashSet.add(parsed.importHash);
+      activeContentKeys.add(contentKey);
+      newRecords.push(parsed);
+      cleanupTargets.push({ calendarId, eventId: ev.id });
+    }
+  };
+
+  scanBucket(snapshot.primaryCalendarId, snapshot.dedicatedEvents);
+  if (
+    snapshot.primaryCalendarId !== 'primary' &&
+    snapshot.primaryEvents &&
+    snapshot.primaryEvents.length > 0
+  ) {
+    scanBucket('primary', snapshot.primaryEvents);
+  }
+
+  return { newRecords, cleanupTargets, skippedEvents };
+}
+
+export async function fetchCalendarInboxSnapshot(
+  token: string,
+  config: SyncConfig,
+  now: Date = new Date()
+): Promise<CalendarInboxSnapshot> {
+  let primaryCalendarId = 'primary';
+  if (config.calendarTarget !== 'primary') {
+    primaryCalendarId = await findOrCreateAgisiganCalendar(
+      token,
+      config.calendarId,
+      config.calendarName || '아기시간'
+    );
+  }
+
+  const timeMin = toRfc3339Local(subDays(now, 14));
+  const timeMax = toRfc3339Local(addDays(now, 2));
+  const query = `timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(
+    timeMax
+  )}&singleEvents=true&maxResults=250`;
+
+  const mainRes = await calFetch(
+    `${CALENDAR_API}/calendars/${encodeURIComponent(primaryCalendarId)}/events?${query}`,
+    token
+  );
+  const mainData = (await mainRes.json()) as { items?: CalendarEventResource[] };
+
+  let primaryEvents: CalendarEventResource[] | undefined;
+  if (primaryCalendarId !== 'primary') {
+    try {
+      const pRes = await calFetch(`${CALENDAR_API}/calendars/primary/events?${query}`, token);
+      const pData = (await pRes.json()) as { items?: CalendarEventResource[] };
+      primaryEvents = pData.items ?? [];
+    } catch {
+      primaryEvents = [];
+    }
+  }
+
+  return {
+    primaryCalendarId,
+    dedicatedEvents: mainData.items ?? [],
+    primaryEvents,
+  };
+}
+
+export async function deleteCalendarInboxEvents(
+  token: string,
+  targets: CalendarInboxTarget[]
+): Promise<void> {
+  for (const { calendarId, eventId } of targets) {
+    const res = await fetch(
+      `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(
+        eventId
+      )}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    if (!res.ok && res.status !== 404 && res.status !== 410) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Google Calendar 삭제 오류 (${res.status}): ${body.slice(0, 180)}`);
+    }
+  }
 }

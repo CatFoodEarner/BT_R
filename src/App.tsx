@@ -98,6 +98,9 @@ export function App() {
     try {
       const res = await syncWithDrive({ interactive, forceAiDoc, forceConsent: false });
       const parts: string[] = [];
+      if (res.ingestedFromCalendar && res.ingestedFromCalendar > 0) {
+        parts.push(`캘린더 기록 ${res.ingestedFromCalendar}건 반영`);
+      }
       if (res.ingestedFromTasks && res.ingestedFromTasks > 0) {
         parts.push(`Tasks 기록 ${res.ingestedFromTasks}건 반영`);
       }

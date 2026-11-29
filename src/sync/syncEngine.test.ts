@@ -9,7 +9,13 @@ import {
   buildAiSummaryHtml,
   buildDailyStatsCsv,
 } from './aiDocGenerator';
-import { buildCalendarPlan } from './calendarSync';
+import {
+  buildCalendarPlan,
+  ingestCalendarInboxEvents,
+  parseCalendarInboxEvent,
+  type CalendarEventResource,
+  type CalendarInboxSnapshot,
+} from './calendarSync';
 import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
 import {
   buildTasksPayload,
@@ -495,5 +501,308 @@ describe('Google Tasks [기록] inbox parser & deduplication', () => {
       { listId: '@default', taskId: 'def_only' },
       { listId: '@default', taskId: 'def_dup' },
     ]);
+  });
+});
+
+describe('Google Calendar [기록] inbox parser & deduplication', () => {
+  const profile: BabyProfile = {
+    id: 'default',
+    name: '아기',
+    birthDate: '2026-01-01',
+    customSlotLabel: '안약',
+    updatedAt: '2026-11-29T00:00:00Z',
+  };
+  const now = new Date('2026-11-29T15:00:00+09:00');
+
+  it('parses point-in-time and duration Calendar events cleanly', () => {
+    const cases: { ev: CalendarEventResource; assertFn: (r: BabyRecord) => void }[] = [
+      {
+        // Point-in-time: default 30m Calendar slot must NOT leak into endTime/durationMin
+        ev: {
+          id: 'ev_formula',
+          summary: '[기록] 분유 140ml',
+          start: { dateTime: '2026-11-29T14:30:00+09:00' },
+          end: { dateTime: '2026-11-29T15:00:00+09:00' },
+          updated: '2026-11-29T05:30:00.000Z',
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('formula');
+          expect(r.startTime).toBe('2026-11-29T14:30:00');
+          expect(r.endTime).toBeUndefined();
+          expect(r.durationMin).toBeUndefined();
+          expect(r.amountMl).toBe(140);
+          expect(r.amountUnit).toBe('ml');
+        },
+      },
+      {
+        ev: {
+          id: 'ev_water',
+          summary: '[기록] 물 30ml',
+          start: { dateTime: '2026-11-29T15:05:00+09:00' },
+          end: { dateTime: '2026-11-29T15:35:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('water');
+          expect(r.amountMl).toBe(30);
+          expect(r.endTime).toBeUndefined();
+        },
+      },
+      {
+        ev: {
+          id: 'ev_solid',
+          summary: '[기록] 이유식 소고기미음 80g',
+          start: { dateTime: '2026-11-29T12:00:00+09:00' },
+          end: { dateTime: '2026-11-29T12:30:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('solid');
+          expect(r.foodItems).toEqual(['소고기미음']);
+          expect(r.amountMl).toBe(80);
+          expect(r.amountUnit).toBe('g');
+          expect(r.endTime).toBeUndefined();
+        },
+      },
+      {
+        ev: {
+          id: 'ev_diaper',
+          summary: '[기록] 기저귀 대변 황금변',
+          start: { dateTime: '2026-11-29T11:20:00+09:00' },
+          end: { dateTime: '2026-11-29T11:30:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('diaper');
+          expect(r.diaperType).toBe('poop');
+          expect(r.stoolColor).toBe('#D29335');
+          expect(r.endTime).toBeUndefined();
+        },
+      },
+      {
+        ev: {
+          id: 'ev_temp',
+          summary: '[기록] 체온 36.8도',
+          start: { dateTime: '2026-11-29T16:00:00+09:00' },
+          end: { dateTime: '2026-11-29T16:10:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('temperature');
+          expect(r.temperatureC).toBe(36.8);
+          expect(r.endTime).toBeUndefined();
+        },
+      },
+      {
+        ev: {
+          id: 'ev_growth',
+          summary: '[기록] 성장 8.5kg 70.2cm 머리 43.5cm',
+          start: { dateTime: '2026-11-29T09:30:00+09:00' },
+          end: { dateTime: '2026-11-29T10:00:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('growth');
+          expect(r.weightKg).toBe(8.5);
+          expect(r.heightCm).toBe(70.2);
+          expect(r.headCm).toBe(43.5);
+          expect(r.endTime).toBeUndefined();
+        },
+      },
+      {
+        ev: {
+          id: 'ev_custom',
+          summary: '[기록] 안약',
+          description: '왼쪽 1방울',
+          start: { dateTime: '2026-11-29T09:00:00+09:00' },
+          end: { dateTime: '2026-11-29T09:10:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('custom_a');
+          expect(r.customLabel).toBe('안약');
+          expect(r.memo).toBe('왼쪽 1방울');
+          expect(r.endTime).toBeUndefined();
+        },
+      },
+      {
+        // Sleep duration extracted from structured Calendar start/end
+        ev: {
+          id: 'ev_nap',
+          summary: '[기록] 낮잠',
+          start: { dateTime: '2026-11-29T13:00:00+09:00' },
+          end: { dateTime: '2026-11-29T14:15:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('nap');
+          expect(r.startTime).toBe('2026-11-29T13:00:00');
+          expect(r.endTime).toBe('2026-11-29T14:15:00');
+          expect(r.durationMin).toBe(75);
+        },
+      },
+      {
+        // Overnight night_sleep across midnight
+        ev: {
+          id: 'ev_night',
+          summary: '[기록] 밤잠',
+          start: { dateTime: '2026-11-28T21:30:00+09:00' },
+          end: { dateTime: '2026-11-29T06:40:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('night_sleep');
+          expect(r.startTime).toBe('2026-11-28T21:30:00');
+          expect(r.endTime).toBe('2026-11-29T06:40:00');
+          expect(r.durationMin).toBe(550);
+        },
+      },
+      {
+        // Start-only sleep event must NOT infer endTime from default 1h Calendar block
+        ev: {
+          id: 'ev_nap_start',
+          summary: '[기록] 낮잠 시작',
+          start: { dateTime: '2026-11-29T15:10:00+09:00' },
+          end: { dateTime: '2026-11-29T16:10:00+09:00' },
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('nap');
+          expect(r.startTime).toBe('2026-11-29T15:10:00');
+          expect(r.endTime).toBeUndefined();
+          expect(r.durationMin).toBeUndefined();
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const parsed = parseCalendarInboxEvent(c.ev, profile, 'mom', now);
+      expect(parsed, `failed to parse ${c.ev.summary}`).not.toBeNull();
+      expect(parsed!.id).toBe(`gcal_${c.ev.id}`);
+      expect(parsed!.importHash).toBe(`gcal:${c.ev.id}`);
+      c.assertFn(parsed!);
+    }
+  });
+
+  it('prevents duplicates, tombstone resurrection, personal-event loss, and cross-calendar copies', () => {
+    const existingRecords: BabyRecord[] = [
+      makeRec({
+        id: 'gcal_already',
+        importHash: 'gcal:already',
+        type: 'formula',
+        startTime: '2026-11-29T08:00:00',
+        amountMl: 120,
+      }),
+      makeRec({
+        id: 'gcal_deleted',
+        importHash: 'gcal:deleted',
+        type: 'water',
+        startTime: '2026-11-29T09:00:00',
+        amountMl: 20,
+        deletedAt: '2026-11-29T01:00:00.000Z',
+      }),
+    ];
+
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'cal_agisigan',
+      dedicatedEvents: [
+        // App-managed event -> NEVER ingested or deleted
+        {
+          id: 'managed1',
+          summary: '[기록] 분유 100ml',
+          extendedProperties: { private: { agisiganKey: 'rec_managed1' } },
+          start: { dateTime: '2026-11-29T07:00:00+09:00' },
+        },
+        // Cancelled event -> ignored
+        {
+          id: 'cancel1',
+          status: 'cancelled',
+          summary: '[기록] 분유 100ml',
+          start: { dateTime: '2026-11-29T07:30:00+09:00' },
+        },
+        // Already ingested -> skipped insert, scheduled for cleanup
+        {
+          id: 'already',
+          summary: '[기록] 분유 120ml',
+          start: { dateTime: '2026-11-29T08:00:00+09:00' },
+        },
+        // Tombstone -> NEVER resurrected, still cleaned up
+        {
+          id: 'deleted',
+          summary: '[기록] 물 20ml',
+          start: { dateTime: '2026-11-29T09:00:00+09:00' },
+        },
+        // Valid new event on dedicated calendar
+        {
+          id: 'ded_dup',
+          summary: '[기록] 분유 160ml',
+          start: { dateTime: '2026-11-29T14:30:00+09:00' },
+          end: { dateTime: '2026-11-29T15:00:00+09:00' },
+          updated: '2026-11-29T05:31:00.000Z',
+        },
+        // Unparseable empty [기록] -> skippedEvents, NEVER deleted
+        {
+          id: 'bad1',
+          summary: '[기록]   ',
+          start: { dateTime: '2026-11-29T15:00:00+09:00' },
+        },
+      ],
+      primaryEvents: [
+        // Personal user event -> untouched
+        {
+          id: 'personal_meeting',
+          summary: '병원 예약',
+          start: { dateTime: '2026-11-29T10:00:00+09:00' },
+        },
+        // Same event duplicated onto primary -> deduplicated, cleaned up from primary
+        {
+          id: 'prim_dup',
+          summary: '[기록] 분유 160ml',
+          start: { dateTime: '2026-11-29T14:30:00+09:00' },
+          end: { dateTime: '2026-11-29T15:00:00+09:00' },
+          updated: '2026-11-29T05:32:00.000Z',
+        },
+        // Event created only on primary calendar
+        {
+          id: 'prim_only',
+          summary: '[입력] 물 40ml',
+          start: { dateTime: '2026-11-29T15:20:00+09:00' },
+          end: { dateTime: '2026-11-29T15:30:00+09:00' },
+          updated: '2026-11-29T06:20:00.000Z',
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(snapshot, existingRecords, profile, 'mom', now);
+
+    expect(res.newRecords).toHaveLength(2);
+    expect(res.newRecords.map((r) => `${r.id}:${r.type}:${r.amountMl}`).sort()).toEqual([
+      'gcal_ded_dup:formula:160',
+      'gcal_prim_only:water:40',
+    ]);
+    expect(res.cleanupTargets).toEqual([
+      { calendarId: 'cal_agisigan', eventId: 'already' },
+      { calendarId: 'cal_agisigan', eventId: 'deleted' },
+      { calendarId: 'cal_agisigan', eventId: 'ded_dup' },
+      { calendarId: 'primary', eventId: 'prim_dup' },
+      { calendarId: 'primary', eventId: 'prim_only' },
+    ]);
+    expect(res.skippedEvents).toEqual(['[기록]']);
+
+    // Concurrent 2-device ingestion produces identical deterministic ID & updatedAt
+    const devSnap: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'concurrent_cal',
+          summary: '[기록] 물 50ml',
+          start: { dateTime: '2026-11-29T15:40:00+09:00' },
+          updated: '2026-11-29T06:40:00.000Z',
+        },
+      ],
+    };
+    const devA = ingestCalendarInboxEvents(devSnap, [], profile, 'mom', now).newRecords;
+    const devB = ingestCalendarInboxEvents(
+      devSnap,
+      [],
+      profile,
+      'dad',
+      new Date('2026-11-29T15:45:00+09:00')
+    ).newRecords;
+
+    expect(devA[0].id).toBe(devB[0].id);
+    expect(devA[0].updatedAt).toBe(devB[0].updatedAt);
+    expect(mergeRecordsLWW(devA, devB)).toHaveLength(1);
   });
 });

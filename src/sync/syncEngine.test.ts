@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseBabytimeInputs } from '../importers/babytimeParser';
 import type { BabyProfile, BabyRecord, ScheduleItem } from '../types/baby';
 import { computePredictions } from '../utils/predictions';
@@ -16,6 +16,13 @@ import {
   type CalendarEventResource,
   type CalendarInboxSnapshot,
 } from './calendarSync';
+import {
+  APPSSCRIPT_MANIFEST_JSON,
+  buildAppsScriptCode,
+  clearCachedAccessToken,
+  fetchAppsScriptAccessToken,
+  hasAppsScriptBridge,
+} from './googleAuth';
 import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
 import {
   buildTasksPayload,
@@ -804,5 +811,115 @@ describe('Google Calendar [기록] inbox parser & deduplication', () => {
     expect(devA[0].id).toBe(devB[0].id);
     expect(devA[0].updatedAt).toBe(devB[0].updatedAt);
     expect(mergeRecordsLWW(devA, devB)).toHaveLength(1);
+  });
+});
+
+describe('Google Apps Script OAuth bridge', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    clearCachedAccessToken();
+  });
+
+  it('detects bridge configuration and generates valid manifest & Code.gs templates', () => {
+    expect(hasAppsScriptBridge({})).toBe(false);
+    expect(hasAppsScriptBridge({ appsScriptUrl: 'https://script.google.com/macros/s/abc/exec' })).toBe(
+      false
+    );
+    expect(
+      hasAppsScriptBridge({
+        appsScriptUrl: 'https://script.google.com/macros/s/abc/exec',
+        appsScriptSecret: 'mysecret1234',
+      })
+    ).toBe(true);
+
+    const manifest = JSON.parse(APPSSCRIPT_MANIFEST_JSON) as {
+      webapp?: { executeAs?: string; access?: string };
+      oauthScopes?: string[];
+    };
+    expect(manifest.webapp?.executeAs).toBe('USER_DEPLOYING');
+    expect(manifest.webapp?.access).toBe('ANYONE_ANONYMOUS');
+    expect(manifest.oauthScopes).toContain('https://www.googleapis.com/auth/drive');
+    expect(manifest.oauthScopes).toContain('https://www.googleapis.com/auth/calendar');
+    expect(manifest.oauthScopes).toContain('https://www.googleapis.com/auth/tasks');
+
+    const code = buildAppsScriptCode('secret"123');
+    expect(code).toContain('BRIDGE_SECRET = "secret\\"123"');
+    expect(code).toContain('ScriptApp.getOAuthToken()');
+    expect(code).toContain('ContentService');
+  });
+
+  it('fetches token via CORS text/plain POST with redirect follow and verifies scopes', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('https://script.google.com/')) {
+        expect(init?.method).toBe('POST');
+        expect(init?.redirect).toBe('follow');
+        expect((init?.headers as Record<string, string>)['Content-Type']).toBe(
+          'text/plain;charset=utf-8'
+        );
+        expect(JSON.parse(String(init?.body))).toEqual({ secret: 'topsecret123' });
+        return new Response(
+          JSON.stringify({ ok: true, access_token: 'ya29.bridge_token', expires_in: 3000 }),
+          { status: 200 }
+        );
+      }
+      if (url.startsWith('https://oauth2.googleapis.com/tokeninfo')) {
+        return new Response(
+          JSON.stringify({
+            scope:
+              'https://www.googleapis.com/auth/drive https://www.googleapis.com/auth/calendar https://www.googleapis.com/auth/tasks',
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const token = await fetchAppsScriptAccessToken(
+      'https://script.google.com/macros/s/deploy123/exec',
+      'topsecret123'
+    );
+    expect(token).toBe('ya29.bridge_token');
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it('rejects secret mismatch or missing Drive scope clearly', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ ok: false, error: '비밀키가 일치하지 않습니다.' }), {
+          status: 200,
+        })
+      )
+    );
+    await expect(
+      fetchAppsScriptAccessToken(
+        'https://script.google.com/macros/s/deploy123/exec',
+        'wrongsecret1'
+      )
+    ).rejects.toThrow('비밀키가 일치하지 않습니다.');
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        if (String(input).startsWith('https://script.google.com/')) {
+          return new Response(
+            JSON.stringify({ ok: true, access_token: 'ya29.noscope', expires_in: 3000 }),
+            { status: 200 }
+          );
+        }
+        return new Response(
+          JSON.stringify({ scope: 'https://www.googleapis.com/auth/userinfo.email' }),
+          { status: 200 }
+        );
+      })
+    );
+    await expect(
+      fetchAppsScriptAccessToken(
+        'https://script.google.com/macros/s/deploy123/exec',
+        'topsecret123'
+      )
+    ).rejects.toThrow('Google Drive 권한이 없습니다');
   });
 });

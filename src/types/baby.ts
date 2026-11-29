@@ -149,6 +149,8 @@ export interface SyncConfig {
   tasksListName?: string;
   lastTasksSyncAt?: string;
   tasksSyncError?: string;
+  appsScriptUrl?: string;
+  appsScriptSecret?: string;
   geminiApiKey?: string;
 }
 

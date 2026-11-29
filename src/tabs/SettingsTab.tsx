@@ -21,7 +21,12 @@ import {
   saveSyncConfig,
 } from '../db/database';
 import { parseBabytimeInputs } from '../importers/babytimeParser';
-import { clearCachedAccessToken } from '../sync/googleAuth';
+import {
+  APPSSCRIPT_MANIFEST_JSON,
+  buildAppsScriptCode,
+  clearCachedAccessToken,
+  hasAppsScriptBridge,
+} from '../sync/googleAuth';
 import {
   cleanupDuplicateResources,
   connectAndEnsureFolder,
@@ -84,6 +89,10 @@ export function SettingsTab({
     syncConfig.tasksTarget ?? 'dedicated'
   );
   const [cleanupMsg, setCleanupMsg] = useState('');
+  const [appsScriptUrl, setAppsScriptUrl] = useState(syncConfig.appsScriptUrl ?? '');
+  const [appsScriptSecret, setAppsScriptSecret] = useState(syncConfig.appsScriptSecret ?? '');
+  const [showBridgeGuide, setShowBridgeGuide] = useState(false);
+  const [copiedBridgePart, setCopiedBridgePart] = useState<'manifest' | 'code' | null>(null);
   const [geminiApiKey, setGeminiApiKey] = useState(syncConfig.geminiApiKey ?? '');
 
   const [showGuide, setShowGuide] = useState(false);
@@ -109,6 +118,8 @@ export function SettingsTab({
     setCalendarTarget(syncConfig.calendarTarget ?? 'dedicated');
     setTasksSyncEnabled(syncConfig.tasksSyncEnabled !== false);
     setTasksTarget(syncConfig.tasksTarget ?? 'dedicated');
+    setAppsScriptUrl(syncConfig.appsScriptUrl ?? '');
+    setAppsScriptSecret(syncConfig.appsScriptSecret ?? '');
     setGeminiApiKey(syncConfig.geminiApiKey ?? '');
   }, [syncConfig]);
 
@@ -143,7 +154,56 @@ export function SettingsTab({
       calendarTarget,
       tasksSyncEnabled,
       tasksTarget,
+      appsScriptUrl: appsScriptUrl.trim() || undefined,
+      appsScriptSecret: appsScriptSecret.trim() || undefined,
       geminiApiKey: geminiApiKey.trim() || undefined,
+    });
+    await onConfigUpdated();
+  };
+
+  const generateRandomSecret = () => {
+    const bytes = new Uint8Array(16);
+    crypto.getRandomValues(bytes);
+    const hex = Array.from(bytes)
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+    setAppsScriptSecret(hex);
+  };
+
+  const handleCopyBridgePart = async (part: 'manifest' | 'code') => {
+    const text =
+      part === 'manifest'
+        ? APPSSCRIPT_MANIFEST_JSON
+        : buildAppsScriptCode(appsScriptSecret.trim());
+    await navigator.clipboard.writeText(text);
+    setCopiedBridgePart(part);
+    setTimeout(() => setCopiedBridgePart(null), 2000);
+  };
+
+  const handleConnectBridge = async () => {
+    if (!appsScriptUrl.trim() || !appsScriptSecret.trim()) {
+      alert('Apps Script 웹앱 URL과 개인 비밀키를 모두 입력해 주세요.');
+      return;
+    }
+    clearCachedAccessToken();
+    await handleSaveSyncSettings();
+    try {
+      await connectAndEnsureFolder(true, true);
+      await onConfigUpdated();
+      await onManualSync();
+    } catch (err) {
+      alert(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleDisconnectBridge = async () => {
+    clearCachedAccessToken();
+    setAppsScriptUrl('');
+    setAppsScriptSecret('');
+    await saveSyncConfig({
+      ...syncConfig,
+      appsScriptUrl: undefined,
+      appsScriptSecret: undefined,
     });
     await onConfigUpdated();
   };
@@ -550,6 +610,130 @@ export function SettingsTab({
             {cleanupMsg}
           </div>
         )}
+
+        {/* Zero-expiry Apps Script OAuth Bridge */}
+        <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              <span className="text-xs font-bold">
+                영구 자동 동기화 (Apps Script 브리지 · 세션 만료 없음)
+              </span>
+              {hasAppsScriptBridge(syncConfig) && (
+                <span className="px-1.5 py-0.5 rounded-md text-[10px] font-bold bg-emerald-100 text-emerald-700 dark:bg-emerald-950/50 dark:text-emerald-300">
+                  연결됨
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowBridgeGuide((v) => !v)}
+              className="text-[11px] font-semibold text-[var(--accent-primary)] shrink-0"
+            >
+              {showBridgeGuide ? '가이드 닫기' : '2분 설치 가이드 & 코드 복사'}
+            </button>
+          </div>
+
+          <p className="text-[11px] text-[var(--text-secondary)]">
+            개인 구글 계정에 Apps Script 웹앱 1개를 배포해 두면 1시간 OAuth 만료 없이 앱을 열 때마다 자동으로 토큰을 갱신합니다.
+          </p>
+
+          {showBridgeGuide && (
+            <div className="app-subtle rounded-xl p-3 text-[11px] space-y-2 leading-relaxed text-[var(--text-secondary)]">
+              <p className="font-bold text-[var(--text-primary)]">
+                2분 설치 방법 (script.google.com)
+              </p>
+              <ol className="list-decimal pl-4 space-y-1">
+                <li>
+                  먼저 아래 <b>비밀키 생성</b> 버튼을 눌러 비밀키를 만드세요.
+                </li>
+                <li>
+                  <a
+                    href="https://script.google.com/home/start"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="underline font-semibold text-[var(--accent-primary)]"
+                  >
+                    script.google.com
+                  </a>{' '}
+                  접속 → <b>새 프로젝트</b> 생성 → 좌측 톱니바퀴(프로젝트 설정)에서{' '}
+                  <b>&quot;편집기에서 appsscript.json 매니페스트 파일 표시&quot;</b> 체크.
+                </li>
+                <li>
+                  <code>appsscript.json</code> 파일 내용을 지우고 아래 <b>appsscript.json 복사</b> 내용으로 덮어씁니다.
+                </li>
+                <li>
+                  <code>Code.gs</code>(또는 <code>코드.gs</code>) 내용을 지우고 아래 <b>Code.gs 복사</b> 내용(비밀키 자동 포함)을 붙여넣어 저장합니다.
+                </li>
+                <li>
+                  우측 상단 <b>배포 → 새 배포 → 웹 앱</b> 선택 → 다음 사용자로 실행: <b>나</b>, 액세스 권한: <b>모든 사용자</b> → <b>배포</b> → 권한 허용 → 나온 <b>웹 앱 URL</b>을 아래에 붙여넣고 <b>브리지 연결 및 동기화</b>를 누르세요.
+                </li>
+              </ol>
+              <div className="flex flex-wrap gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => handleCopyBridgePart('manifest')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg app-card border border-[var(--border-subtle)] font-bold text-[var(--accent-primary)]"
+                >
+                  {copiedBridgePart === 'manifest' ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedBridgePart === 'manifest' ? 'appsscript.json 복사됨!' : 'appsscript.json 복사'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleCopyBridgePart('code')}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg app-card border border-[var(--border-subtle)] font-bold text-[var(--accent-primary)]"
+                >
+                  {copiedBridgePart === 'code' ? <Check size={12} /> : <Copy size={12} />}
+                  {copiedBridgePart === 'code' ? 'Code.gs 복사됨!' : 'Code.gs 복사'}
+                </button>
+              </div>
+            </div>
+          )}
+
+          <div className="space-y-2">
+            <input
+              type="url"
+              value={appsScriptUrl}
+              onChange={(e) => setAppsScriptUrl(e.target.value)}
+              placeholder="Apps Script 웹앱 URL (https://script.google.com/macros/s/.../exec)"
+              className="w-full px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+            />
+            <div className="flex items-center gap-2">
+              <input
+                type="password"
+                value={appsScriptSecret}
+                onChange={(e) => setAppsScriptSecret(e.target.value)}
+                placeholder="개인 비밀키 (16자 이상 권장)"
+                className="flex-1 px-3 py-2 rounded-xl border border-[var(--border-subtle)] bg-transparent text-xs"
+              />
+              <button
+                type="button"
+                onClick={generateRandomSecret}
+                className="px-3 py-2 rounded-xl app-subtle text-xs font-bold shrink-0"
+              >
+                비밀키 생성
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={handleConnectBridge}
+                className="flex-1 py-2 px-3 rounded-xl text-white text-xs font-bold"
+                style={{ backgroundColor: 'var(--accent-primary)' }}
+              >
+                브리지 연결 및 동기화
+              </button>
+              {hasAppsScriptBridge(syncConfig) && (
+                <button
+                  type="button"
+                  onClick={handleDisconnectBridge}
+                  className="py-2 px-3 rounded-xl app-subtle text-xs font-bold text-rose-500"
+                >
+                  브리지 해제
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
 
         {/* Spouse sharing code */}
         <div className="pt-2 border-t border-[var(--border-subtle)] space-y-2">

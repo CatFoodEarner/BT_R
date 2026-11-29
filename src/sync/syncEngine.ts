@@ -157,6 +157,8 @@ export async function connectAndEnsureFolder(
     interactive,
     forceConsent,
     loginHint: cfg.userEmail,
+    appsScriptUrl: cfg.appsScriptUrl,
+    appsScriptSecret: cfg.appsScriptSecret,
   });
 
   let userEmail = cfg.userEmail;

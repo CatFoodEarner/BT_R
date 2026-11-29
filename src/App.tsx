@@ -21,7 +21,7 @@ import {
   setMeta,
   syncBus,
 } from './db/database';
-import { getCachedAccessToken } from './sync/googleAuth';
+import { getCachedAccessToken, hasAppsScriptBridge } from './sync/googleAuth';
 import { syncWithDrive } from './sync/syncEngine';
 import { HomeTab } from './tabs/HomeTab';
 import { ScheduleAiTab } from './tabs/ScheduleAiTab';
@@ -93,8 +93,9 @@ export function App() {
 
   const runSync = useCallback(async (interactive = false, forceAiDoc = false) => {
     const cfg = await getSyncConfig();
-    if (!cfg.clientId || !cfg.userEmail) return;
-    const hasToken = Boolean(getCachedAccessToken());
+    const hasBridge = hasAppsScriptBridge(cfg);
+    if (!hasBridge && (!cfg.clientId || !cfg.userEmail)) return;
+    const hasToken = hasBridge || Boolean(getCachedAccessToken());
     setTokenActive(hasToken);
     if (!interactive && !hasToken) return;
 
@@ -170,6 +171,9 @@ export function App() {
   }, [active]);
 
   const daysOld = babyDaysOld(profile.birthDate);
+  const hasBridge = hasAppsScriptBridge(syncConfig);
+  const isConnected = Boolean(syncConfig.userEmail || hasBridge);
+  const sessionHealthy = hasBridge || tokenActive;
 
   const openQuickAdd = (type: RecordType) => {
     setEditingRecord(null);
@@ -209,14 +213,14 @@ export function App() {
                 </span>
               </div>
               <div className="text-[10px] truncate">
-                {syncConfig.userEmail ? (
-                  !tokenActive && !isSyncing ? (
+                {isConnected ? (
+                  !sessionHealthy && !isSyncing ? (
                     <span className="text-amber-600 dark:text-amber-400 font-semibold">
                       세션 만료 · 구름 아이콘 눌러 동기화
                     </span>
                   ) : (
                     <span className="text-[var(--text-secondary)]">
-                      {syncMessage || 'Google Drive 연동됨'}
+                      {syncMessage || (hasBridge ? '영구 자동 동기화 연결됨' : 'Google Drive 연동됨')}
                     </span>
                   )
                 ) : (
@@ -229,22 +233,22 @@ export function App() {
           <div className="flex items-center gap-1.5 shrink-0">
             <button
               type="button"
-              onClick={() => (syncConfig.userEmail ? runSync(true, false) : setTab('settings'))}
+              onClick={() => (isConnected ? runSync(true, false) : setTab('settings'))}
               className={`relative p-2 rounded-xl app-subtle text-[var(--text-secondary)] hover:text-[var(--accent-primary)] ${
-                syncConfig.userEmail && !tokenActive && !isSyncing
+                isConnected && !sessionHealthy && !isSyncing
                   ? 'ring-1 ring-amber-400/70'
                   : ''
               }`}
               title={
-                syncConfig.userEmail && !tokenActive && !isSyncing
+                isConnected && !sessionHealthy && !isSyncing
                   ? '세션 만료 · 클릭하여 Google 동기화'
                   : 'Google Drive 동기화'
               }
             >
               {isSyncing ? (
                 <RefreshCw size={16} className="animate-spin text-[var(--accent-primary)]" />
-              ) : syncConfig.userEmail ? (
-                tokenActive ? (
+              ) : isConnected ? (
+                sessionHealthy ? (
                   <Cloud size={16} className="text-emerald-500" />
                 ) : (
                   <>

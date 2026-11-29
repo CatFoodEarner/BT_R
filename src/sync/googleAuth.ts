@@ -36,6 +36,168 @@ export interface AccessTokenOptions {
   interactive?: boolean;
   forceConsent?: boolean;
   loginHint?: string;
+  appsScriptUrl?: string;
+  appsScriptSecret?: string;
+}
+
+export function hasAppsScriptBridge(cfg: {
+  appsScriptUrl?: string;
+  appsScriptSecret?: string;
+}): boolean {
+  return Boolean(cfg.appsScriptUrl?.trim() && cfg.appsScriptSecret?.trim());
+}
+
+export const APPSSCRIPT_MANIFEST_JSON = JSON.stringify(
+  {
+    timeZone: 'Asia/Seoul',
+    dependencies: {},
+    exceptionLogging: 'STACKDRIVER',
+    runtimeVersion: 'V8',
+    webapp: {
+      executeAs: 'USER_DEPLOYING',
+      access: 'ANYONE_ANONYMOUS',
+    },
+    oauthScopes: [
+      'https://www.googleapis.com/auth/drive',
+      'https://www.googleapis.com/auth/calendar',
+      'https://www.googleapis.com/auth/tasks',
+      'https://www.googleapis.com/auth/userinfo.email',
+      'https://www.googleapis.com/auth/userinfo.profile',
+    ],
+  },
+  null,
+  2
+);
+
+export function buildAppsScriptCode(secret: string): string {
+  const safeSecret = (secret || '여기에_비밀키_입력').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `const BRIDGE_SECRET = "${safeSecret}";
+
+function doPost(e) {
+  try {
+    const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : "{}";
+    const body = JSON.parse(raw);
+    if (!BRIDGE_SECRET || body.secret !== BRIDGE_SECRET) {
+      return jsonOut({ ok: false, error: "비밀키가 일치하지 않습니다." });
+    }
+    const token = ScriptApp.getOAuthToken();
+    const email = Session.getActiveUser().getEmail() || "";
+    return jsonOut({
+      ok: true,
+      access_token: token,
+      expires_in: 3000,
+      email: email
+    });
+  } catch (err) {
+    return jsonOut({ ok: false, error: String(err && err.message ? err.message : err) });
+  }
+}
+
+function doGet() {
+  return jsonOut({ ok: true, status: "ready" });
+}
+
+function jsonOut(obj) {
+  return ContentService
+    .createTextOutput(JSON.stringify(obj))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+`;
+}
+
+export async function fetchAppsScriptAccessToken(
+  webAppUrl: string,
+  secret: string
+): Promise<string> {
+  const trimmedUrl = webAppUrl.trim();
+  const trimmedSecret = secret.trim();
+  if (!trimmedUrl.startsWith('https://script.google.com/')) {
+    throw new Error('Apps Script 웹앱 URL은 https://script.google.com/ 으로 시작해야 합니다.');
+  }
+  if (trimmedSecret.length < 8) {
+    throw new Error('개인 비밀키는 8자 이상으로 입력해 주세요.');
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(trimmedUrl, {
+      method: 'POST',
+      mode: 'cors',
+      redirect: 'follow',
+      headers: {
+        'Content-Type': 'text/plain;charset=utf-8',
+      },
+      body: JSON.stringify({ secret: trimmedSecret }),
+    });
+  } catch (err) {
+    throw new Error(
+      `Apps Script 브리지 연결 실패: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
+
+  const text = await res.text().catch(() => '');
+  let data: {
+    ok?: boolean;
+    access_token?: string;
+    expires_in?: number;
+    email?: string;
+    error?: string;
+  };
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(
+      `Apps Script 응답 형식 오류 (HTTP ${res.status}): 배포 시 액세스 권한을 "모든 사용자(Anyone)"로 설정했는지 확인해 주세요.`
+    );
+  }
+
+  if (!res.ok || !data.ok || !data.access_token) {
+    throw new Error(data.error || `Apps Script 토큰 발급 실패 (${res.status})`);
+  }
+
+  let driveOk = true;
+  let calGranted = true;
+  let tasksGranted = true;
+  try {
+    const infoRes = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?access_token=${encodeURIComponent(
+        data.access_token
+      )}`
+    );
+    if (infoRes.ok) {
+      const info = (await infoRes.json()) as { scope?: string };
+      if (info.scope) {
+        driveOk = hasDriveScope(info.scope);
+        calGranted = hasCalendarScope(info.scope);
+        tasksGranted = hasTasksScope(info.scope);
+      }
+    }
+  } catch {
+    // Transient tokeninfo failure: rely on deployed manifest scopes
+  }
+
+  if (!driveOk) {
+    clearCachedAccessToken();
+    throw new Error(
+      'Apps Script에 Google Drive 권한이 없습니다. appsscript.json을 붙여넣고 [새 배포] 또는 [배포 관리 → 새 버전]으로 다시 배포해 주세요.'
+    );
+  }
+
+  const expiresAt = Date.now() + (data.expires_in ?? 3000) * 1000;
+  cachedToken = data.access_token;
+  tokenExpiresAt = expiresAt;
+  grantedDriveScope = true;
+  grantedCalendarScope = calGranted;
+  grantedTasksScope = tasksGranted;
+  saveTokenToStorage({
+    token: data.access_token,
+    expiresAt,
+    driveScope: true,
+    calendarScope: calGranted,
+    tasksScope: tasksGranted,
+  });
+
+  return data.access_token;
 }
 
 const TOKEN_STORAGE_KEY = 'agisigan_oauth_cache';
@@ -245,6 +407,10 @@ export async function requestGoogleAccessToken(
   if (!forceConsent) {
     const existing = getCachedAccessToken();
     if (existing) return existing;
+  }
+
+  if (opts.appsScriptUrl?.trim() && opts.appsScriptSecret?.trim()) {
+    return fetchAppsScriptAccessToken(opts.appsScriptUrl, opts.appsScriptSecret);
   }
 
   if (!clientId.trim()) {

@@ -11,7 +11,12 @@ import {
 } from './aiDocGenerator';
 import { buildCalendarPlan } from './calendarSync';
 import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
-import { buildTasksPayload } from './tasksSync';
+import {
+  buildTasksPayload,
+  ingestTasksInboxRecords,
+  parseTaskInboxItem,
+  type TaskResource,
+} from './tasksSync';
 
 function makeRec(overrides: Partial<BabyRecord>): BabyRecord {
   return {
@@ -232,4 +237,221 @@ describe('AI Doc & CSV generator', () => {
       expect(csv).toContain('2026-11-28');
     }
   );
+});
+
+describe('Google Tasks [기록] inbox parser & deduplication', () => {
+  const profile: BabyProfile = {
+    id: 'default',
+    name: '아기',
+    birthDate: '2026-01-01',
+    customSlotLabel: '안약',
+    updatedAt: '2026-11-29T00:00:00Z',
+  };
+  const now = new Date('2026-11-29T15:00:00+09:00');
+
+  it('parses all record types including overnight night_sleep and notes', () => {
+    const cases: { task: TaskResource; assertFn: (rec: BabyRecord) => void }[] = [
+      {
+        task: { id: 't_formula', title: '[기록] 2026-11-29 14:30 | 분유 | 140ml', notes: '잘 먹음' },
+        assertFn: (r) => {
+          expect(r.type).toBe('formula');
+          expect(r.startTime).toBe('2026-11-29T14:30:00');
+          expect(r.amountMl).toBe(140);
+          expect(r.amountUnit).toBe('ml');
+          expect(r.memo).toBe('잘 먹음');
+        },
+      },
+      {
+        task: { id: 't_water', title: '[기록] 2026-11-29 15:05 | 물 | 30ml' },
+        assertFn: (r) => {
+          expect(r.type).toBe('water');
+          expect(r.amountMl).toBe(30);
+          expect(r.amountUnit).toBe('ml');
+        },
+      },
+      {
+        task: { id: 't_solid', title: '[기록] 2026-11-29 12:00 | 이유식 | 소고기미음 80g' },
+        assertFn: (r) => {
+          expect(r.type).toBe('solid');
+          expect(r.amountMl).toBe(80);
+          expect(r.amountUnit).toBe('g');
+          expect(r.foodItems).toEqual(['소고기미음']);
+        },
+      },
+      {
+        task: { id: 't_nap', title: '[기록] 2026-11-29 13:00~14:15 | 낮잠 | 75분' },
+        assertFn: (r) => {
+          expect(r.type).toBe('nap');
+          expect(r.startTime).toBe('2026-11-29T13:00:00');
+          expect(r.endTime).toBe('2026-11-29T14:15:00');
+          expect(r.durationMin).toBe(75);
+        },
+      },
+      {
+        task: { id: 't_night', title: '[기록] 2026-11-28 21:30~06:40 | 밤잠 | 통잠' },
+        assertFn: (r) => {
+          expect(r.type).toBe('night_sleep');
+          expect(r.startTime).toBe('2026-11-28T21:30:00');
+          expect(r.endTime).toBe('2026-11-29T06:40:00');
+          expect(r.durationMin).toBe(550);
+          expect(r.memo).toBe('통잠');
+        },
+      },
+      {
+        task: { id: 't_breast', title: '[기록] 2026-11-29 10:00 | 모유 | 왼쪽 12분' },
+        assertFn: (r) => {
+          expect(r.type).toBe('breast');
+          expect(r.breastSide).toBe('left');
+          expect(r.leftMin).toBe(12);
+          expect(r.durationMin).toBe(12);
+        },
+      },
+      {
+        task: { id: 't_pee', title: '[입력] 2026-11-29 11:10 | 기저귀 | 소변' },
+        assertFn: (r) => {
+          expect(r.type).toBe('diaper');
+          expect(r.diaperType).toBe('pee');
+        },
+      },
+      {
+        task: { id: 't_poop', title: '[기록] 2026-11-29 11:20 | 기저귀 | 대변 황금변' },
+        assertFn: (r) => {
+          expect(r.type).toBe('diaper');
+          expect(r.diaperType).toBe('poop');
+          expect(r.stoolColor).toBe('#D29335');
+        },
+      },
+      {
+        task: { id: 't_both', title: '[기록] 2026-11-29 11:30 | 위생 | 소변+대변' },
+        assertFn: (r) => {
+          expect(r.type).toBe('diaper');
+          expect(r.diaperType).toBe('both');
+        },
+      },
+      {
+        task: { id: 't_bath', title: '[기록] 2026-11-29 19:00 | 목욕 | 저녁 목욕' },
+        assertFn: (r) => {
+          expect(r.type).toBe('bath');
+          expect(r.memo).toBe('저녁 목욕');
+        },
+      },
+      {
+        task: { id: 't_temp', title: '[기록] 2026-11-29 16:00 | 체온 | 36.8도' },
+        assertFn: (r) => {
+          expect(r.type).toBe('temperature');
+          expect(r.temperatureC).toBe(36.8);
+        },
+      },
+      {
+        task: { id: 't_growth', title: '[기록] 2026-11-29 09:30 | 성장 | 8.5kg 70.2cm 머리 43.5cm' },
+        assertFn: (r) => {
+          expect(r.type).toBe('growth');
+          expect(r.weightKg).toBe(8.5);
+          expect(r.heightCm).toBe(70.2);
+          expect(r.headCm).toBe(43.5);
+        },
+      },
+      {
+        task: { id: 't_custom', title: '[기록] 2026-11-29 09:00 | 안약 | 왼쪽 1방울' },
+        assertFn: (r) => {
+          expect(r.type).toBe('custom_a');
+          expect(r.customLabel).toBe('안약');
+        },
+      },
+      {
+        task: {
+          id: 't_fallback',
+          title: '[기록] 분유 | 120ml',
+          updated: '2026-11-29T05:15:00.000Z',
+        },
+        assertFn: (r) => {
+          expect(r.type).toBe('formula');
+          expect(r.amountMl).toBe(120);
+          expect(r.updatedAt).toBe('2026-11-29T05:15:00.000Z');
+        },
+      },
+    ];
+
+    for (const c of cases) {
+      const parsed = parseTaskInboxItem(c.task, profile, 'mom', now);
+      expect(parsed, `failed to parse ${c.task.title}`).not.toBeNull();
+      expect(parsed!.id).toBe(`gtask_${c.task.id}`);
+      expect(parsed!.importHash).toBe(`gtask:${c.task.id}`);
+      c.assertFn(parsed!);
+    }
+  });
+
+  it('prevents duplicates, tombstones resurrection, unparsed deletion, and concurrent device skew', () => {
+    const existingRecords: BabyRecord[] = [
+      // Active already-ingested task record
+      makeRec({
+        id: 'gtask_already',
+        importHash: 'gtask:already',
+        type: 'formula',
+        startTime: '2026-11-29T08:00:00',
+        amountMl: 120,
+      }),
+      // Soft-deleted ingested task record (tombstone)
+      makeRec({
+        id: 'gtask_deleted',
+        importHash: 'gtask:deleted',
+        type: 'water',
+        startTime: '2026-11-29T09:00:00',
+        amountMl: 20,
+        deletedAt: '2026-11-29T01:00:00.000Z',
+      }),
+    ];
+
+    const tasks: TaskResource[] = [
+      // Summary & normal & completed tasks -> ignored completely
+      { id: 'sum1', title: '[아기시간] 아기 지금현황 · 오늘·어제 요약', status: 'needsAction' },
+      { id: 'normal1', title: '기저귀 사기', status: 'needsAction' },
+      { id: 'done1', title: '[기록] 2026-11-29 10:00 | 분유 | 100ml', status: 'completed' },
+      // Already ingested -> skipped insert, scheduled for cleanup
+      { id: 'already', title: '[기록] 2026-11-29 08:00 | 분유 | 120ml', status: 'needsAction' },
+      // Tombstoned -> NEVER resurrected, still scheduled for cleanup
+      { id: 'deleted', title: '[기록] 2026-11-29 09:00 | 물 | 20ml', status: 'needsAction' },
+      // Duplicate pair created twice by Gemini -> only 1 inserted, BOTH cleaned up
+      {
+        id: 'dup_a',
+        title: '[기록] 2026-11-29 14:30 | 분유 | 160ml',
+        updated: '2026-11-29T05:31:00.000Z',
+      },
+      {
+        id: 'dup_b',
+        title: '[기록] 2026-11-29 14:30 | 분유 | 160ml',
+        updated: '2026-11-29T05:32:00.000Z',
+      },
+      // Unparseable empty [기록] -> kept (NOT in cleanupTaskIds), reported in skippedTasks
+      { id: 'bad1', title: '[기록]   ', status: 'needsAction' },
+    ];
+
+    const res = ingestTasksInboxRecords(tasks, existingRecords, profile, 'mom', now);
+
+    expect(res.newRecords).toHaveLength(1);
+    expect(res.newRecords[0].id).toBe('gtask_dup_a');
+    expect(res.newRecords[0].amountMl).toBe(160);
+    expect(res.cleanupTaskIds).toEqual(['already', 'deleted', 'dup_a', 'dup_b']);
+    expect(res.skippedTasks).toEqual(['[기록]']);
+
+    // Concurrent 2-device ingestion produces identical deterministic ID & updatedAt
+    const devA = ingestTasksInboxRecords(
+      [{ id: 'concurrent1', title: '[기록] 2026-11-29 15:00 | 물 | 40ml', updated: '2026-11-29T06:00:00.000Z' }],
+      [],
+      profile,
+      'mom',
+      now
+    ).newRecords;
+    const devB = ingestTasksInboxRecords(
+      [{ id: 'concurrent1', title: '[기록] 2026-11-29 15:00 | 물 | 40ml', updated: '2026-11-29T06:00:00.000Z' }],
+      [],
+      profile,
+      'dad',
+      new Date('2026-11-29T15:05:00+09:00')
+    ).newRecords;
+
+    expect(devA[0].id).toBe(devB[0].id);
+    expect(devA[0].updatedAt).toBe(devB[0].updatedAt);
+    expect(mergeRecordsLWW(devA, devB)).toHaveLength(1);
+  });
 });

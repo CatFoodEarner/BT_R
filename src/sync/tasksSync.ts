@@ -1,10 +1,12 @@
-import { format, parseISO, subDays } from 'date-fns';
+import { addDays, format, parseISO, subDays } from 'date-fns';
 import { ko } from 'date-fns/locale';
 import { calculateAgeMonths, estimatePercentile } from '../data/growthStandards';
 import {
   type BabyProfile,
   type BabyRecord,
+  type RecordType,
   type ScheduleItem,
+  STOOL_COLORS,
   stoolColorLabel,
   type SyncConfig,
 } from '../types/baby';
@@ -229,11 +231,616 @@ interface TaskListResource {
   title?: string;
 }
 
-interface TaskResource {
+export interface TaskResource {
   id: string;
   title?: string;
   notes?: string;
   status?: string;
+  updated?: string;
+}
+
+export interface TasksSnapshot {
+  tasksListId: string;
+  existingTasks: TaskResource[];
+}
+
+export interface TasksInboxIngestResult {
+  newRecords: BabyRecord[];
+  cleanupTaskIds: string[];
+  skippedTasks: string[];
+}
+
+export function recordContentKey(r: BabyRecord): string {
+  return [
+    r.type,
+    r.startTime.slice(0, 16),
+    r.endTime?.slice(0, 16) ?? '',
+    r.durationMin ?? '',
+    r.amountMl ?? '',
+    r.amountUnit ?? '',
+    r.diaperType ?? '',
+    r.temperatureC ?? '',
+    r.weightKg ?? '',
+    r.heightCm ?? '',
+    r.headCm ?? '',
+    (r.foodItems ?? []).join(','),
+    (r.memo ?? '').trim(),
+  ].join('|');
+}
+
+function toLocalIsoMinute(d: Date): string {
+  return format(d, "yyyy-MM-dd'T'HH:mm:00");
+}
+
+function parseClockTime(raw: string): { hour: number; minute: number } | null {
+  const s = raw.trim();
+  const ampmColon = s.match(/^(오전|오후)\s*(\d{1,2}):(\d{2})$/);
+  if (ampmColon) {
+    let h = parseInt(ampmColon[2], 10);
+    const m = parseInt(ampmColon[3], 10);
+    if (ampmColon[1] === '오후' && h < 12) h += 12;
+    if (ampmColon[1] === '오전' && h === 12) h = 0;
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) return { hour: h, minute: m };
+    return null;
+  }
+
+  const ampmKo = s.match(/^(?:(오전|오후)\s*)?(\d{1,2})시(?:\s*(\d{1,2})분?)?$/);
+  if (ampmKo) {
+    let h = parseInt(ampmKo[2], 10);
+    const m = ampmKo[3] ? parseInt(ampmKo[3], 10) : 0;
+    if (ampmKo[1] === '오후' && h < 12) h += 12;
+    if (ampmKo[1] === '오전' && h === 12) h = 0;
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) return { hour: h, minute: m };
+    return null;
+  }
+
+  const colon = s.match(/^(\d{1,2}):(\d{2})$/);
+  if (colon) {
+    const h = parseInt(colon[1], 10);
+    const m = parseInt(colon[2], 10);
+    if (h >= 0 && h <= 23 && m >= 0 && m <= 59) return { hour: h, minute: m };
+  }
+  return null;
+}
+
+function makeDateAt(base: Date, hour: number, minute: number, year?: number, month?: number, day?: number): Date {
+  return new Date(
+    year ?? base.getFullYear(),
+    month !== undefined ? month - 1 : base.getMonth(),
+    day ?? base.getDate(),
+    hour,
+    minute,
+    0,
+    0
+  );
+}
+
+function parseInboxTimeRange(
+  raw: string,
+  baseNow: Date
+): { startTime: string; endTime?: string } | null {
+  const s = raw.trim().replace(/T/g, ' ');
+  if (!s) return null;
+
+  // Full range with two explicit dates: YYYY-MM-DD HH:mm ~ YYYY-MM-DD HH:mm
+  const fullRange = s.match(
+    /^(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s+(\d{1,2}):(\d{2})\s*[~-]\s*(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s+(\d{1,2}):(\d{2})$/
+  );
+  if (fullRange) {
+    const start = makeDateAt(
+      baseNow,
+      parseInt(fullRange[4], 10),
+      parseInt(fullRange[5], 10),
+      parseInt(fullRange[1], 10),
+      parseInt(fullRange[2], 10),
+      parseInt(fullRange[3], 10)
+    );
+    const end = makeDateAt(
+      baseNow,
+      parseInt(fullRange[9], 10),
+      parseInt(fullRange[10], 10),
+      parseInt(fullRange[6], 10),
+      parseInt(fullRange[7], 10),
+      parseInt(fullRange[8], 10)
+    );
+    return { startTime: toLocalIsoMinute(start), endTime: toLocalIsoMinute(end) };
+  }
+
+  // Date + time range: YYYY-MM-DD HH:mm~HH:mm (roll end +1 day if end < start)
+  const dateRange = s.match(
+    /^(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s+(\d{1,2}):(\d{2})\s*[~-]\s*(\d{1,2}):(\d{2})$/
+  );
+  if (dateRange) {
+    const y = parseInt(dateRange[1], 10);
+    const mo = parseInt(dateRange[2], 10);
+    const d = parseInt(dateRange[3], 10);
+    const sh = parseInt(dateRange[4], 10);
+    const sm = parseInt(dateRange[5], 10);
+    const eh = parseInt(dateRange[6], 10);
+    const em = parseInt(dateRange[7], 10);
+    const start = makeDateAt(baseNow, sh, sm, y, mo, d);
+    let end = makeDateAt(baseNow, eh, em, y, mo, d);
+    if (eh * 60 + em < sh * 60 + sm) {
+      end = addDays(end, 1);
+    }
+    return { startTime: toLocalIsoMinute(start), endTime: toLocalIsoMinute(end) };
+  }
+
+  // Single YYYY-MM-DD + clock time (24h or 오전/오후/시분)
+  const fullSingle = s.match(/^(\d{4})[-./](\d{1,2})[-./](\d{1,2})\s+(.+)$/);
+  if (fullSingle) {
+    const clk = parseClockTime(fullSingle[4]);
+    if (clk) {
+      const start = makeDateAt(
+        baseNow,
+        clk.hour,
+        clk.minute,
+        parseInt(fullSingle[1], 10),
+        parseInt(fullSingle[2], 10),
+        parseInt(fullSingle[3], 10)
+      );
+      return { startTime: toLocalIsoMinute(start) };
+    }
+  }
+
+  // Month/Day + optional range or clock time: M/D HH:mm(~HH:mm) or M월 D일 HH:mm
+  const mdMatch = s.match(/^(\d{1,2})\s*(?:\/|\.|월)\s*(\d{1,2})일?\s+(.+)$/);
+  if (mdMatch) {
+    const mo = parseInt(mdMatch[1], 10);
+    const d = parseInt(mdMatch[2], 10);
+    const rest = mdMatch[3].trim();
+    const mdRange = rest.match(/^(.+?)\s*[~-]\s*(.+)$/);
+    if (mdRange) {
+      const c1 = parseClockTime(mdRange[1]);
+      const c2 = parseClockTime(mdRange[2]);
+      if (c1 && c2) {
+        const start = makeDateAt(baseNow, c1.hour, c1.minute, baseNow.getFullYear(), mo, d);
+        let end = makeDateAt(baseNow, c2.hour, c2.minute, baseNow.getFullYear(), mo, d);
+        if (c2.hour * 60 + c2.minute < c1.hour * 60 + c1.minute) {
+          end = addDays(end, 1);
+        }
+        return { startTime: toLocalIsoMinute(start), endTime: toLocalIsoMinute(end) };
+      }
+    }
+    const clk = parseClockTime(rest);
+    if (clk) {
+      const start = makeDateAt(baseNow, clk.hour, clk.minute, baseNow.getFullYear(), mo, d);
+      return { startTime: toLocalIsoMinute(start) };
+    }
+  }
+
+  // Optional 어제/오늘 prefix
+  let dayBase = baseNow;
+  let clockPart = s;
+  if (s.startsWith('어제 ')) {
+    dayBase = subDays(baseNow, 1);
+    clockPart = s.slice(3).trim();
+  } else if (s.startsWith('오늘 ')) {
+    clockPart = s.slice(3).trim();
+  }
+
+  // Time-only range: HH:mm~HH:mm
+  const timeRange = clockPart.match(/^(.+?)\s*[~-]\s*(.+)$/);
+  if (timeRange) {
+    const c1 = parseClockTime(timeRange[1]);
+    const c2 = parseClockTime(timeRange[2]);
+    if (c1 && c2) {
+      const start = makeDateAt(dayBase, c1.hour, c1.minute);
+      let end = makeDateAt(dayBase, c2.hour, c2.minute);
+      if (c2.hour * 60 + c2.minute < c1.hour * 60 + c1.minute) {
+        end = addDays(end, 1);
+      }
+      return { startTime: toLocalIsoMinute(start), endTime: toLocalIsoMinute(end) };
+    }
+  }
+
+  const singleClk = parseClockTime(clockPart);
+  if (singleClk) {
+    return { startTime: toLocalIsoMinute(makeDateAt(dayBase, singleClk.hour, singleClk.minute)) };
+  }
+
+  return null;
+}
+
+function detectRecordType(
+  categoryRaw: string,
+  detailRaw: string,
+  profile: BabyProfile,
+  startHour: number
+): { type: RecordType; customLabel?: string } {
+  const cat = categoryRaw.trim();
+  const combined = `${cat} ${detailRaw}`.trim();
+  const customLabel = profile.customSlotLabel?.trim();
+
+  if (customLabel && (cat.includes(customLabel) || combined.includes(customLabel))) {
+    return { type: 'custom_a', customLabel };
+  }
+
+  const matchTarget = cat || combined;
+  if (/유축\s*수유|젖병\s*모유|모유\s*젖병/.test(matchTarget)) return { type: 'pumped_feeding' };
+  if (/유축/.test(matchTarget)) return { type: 'pumping' };
+  if (/분유/.test(matchTarget)) return { type: 'formula' };
+  if (/모유|직수/.test(matchTarget)) return { type: 'breast' };
+  if (/이유식|미음|죽|간식|식사/.test(matchTarget)) {
+    if (/이유식|미음|죽|간식/.test(combined)) return { type: 'solid' };
+    if (/분유/.test(combined)) return { type: 'formula' };
+    if (/모유|직수/.test(combined)) return { type: 'breast' };
+    if (/물|보리차|음수/.test(combined)) return { type: 'water' };
+    return { type: 'solid' };
+  }
+  if (/^(물|음수|보리차)$/.test(cat) || /물|음수|보리차/.test(matchTarget)) {
+    return { type: 'water' };
+  }
+  if (/밤잠|야간\s*수면|취침/.test(matchTarget)) return { type: 'night_sleep' };
+  if (/낮잠/.test(matchTarget)) return { type: 'nap' };
+  if (/수면|잠/.test(matchTarget)) {
+    return { type: startHour >= 19 || startHour < 6 ? 'night_sleep' : 'nap' };
+  }
+  if (/기저귀|소변|대변|배변|쉬야|응가/.test(matchTarget)) return { type: 'diaper' };
+  if (/위생/.test(cat)) {
+    if (/목욕|샤워|씻기/.test(detailRaw)) return { type: 'bath' };
+    if (/소변|대변|배변|기저귀|쉬|응가/.test(detailRaw)) return { type: 'diaper' };
+  }
+  if (/목욕|샤워|씻기/.test(matchTarget)) return { type: 'bath' };
+  if (/터미타임|배밀이/.test(matchTarget)) return { type: 'tummy_time' };
+  if (/놀이|산책|외출/.test(matchTarget)) return { type: 'play' };
+  if (/체온|발열/.test(matchTarget)) return { type: 'temperature' };
+  if (/투약|해열제|비타민|유산균|약/.test(matchTarget)) return { type: 'medication' };
+  if (/성장|몸무게|체중|키|신장|머리둘레/.test(matchTarget)) return { type: 'growth' };
+
+  return { type: 'other', customLabel: cat || undefined };
+}
+
+function mapStoolColorHex(text: string): string | undefined {
+  const hexByKeyword: [RegExp, string][] = [
+    [/황금/, STOOL_COLORS[0].hex],
+    [/연노랑|노랑|노란/, STOOL_COLORS[1].hex],
+    [/갈색/, STOOL_COLORS[2].hex],
+    [/녹변|초록/, STOOL_COLORS[3].hex],
+    [/흑변|검은|진녹/, STOOL_COLORS[4].hex],
+    [/붉은|빨간|혈변/, STOOL_COLORS[5].hex],
+  ];
+  for (const [re, hex] of hexByKeyword) {
+    if (re.test(text)) return hex;
+  }
+  return undefined;
+}
+
+function parseDurationFromText(text: string): { durationMin?: number; stripped: string } {
+  let working = text;
+  const hm = working.match(/(\d+(?:\.\d+)?)\s*시간(?:\s*(\d+)\s*분)?/);
+  if (hm) {
+    const mins = Math.round(parseFloat(hm[1]) * 60) + (hm[2] ? parseInt(hm[2], 10) : 0);
+    working = working.replace(hm[0], ' ');
+    return { durationMin: mins, stripped: working };
+  }
+  const mOnly = working.match(/(\d+)\s*분/);
+  if (mOnly) {
+    const mins = parseInt(mOnly[1], 10);
+    working = working.replace(mOnly[0], ' ');
+    return { durationMin: mins, stripped: working };
+  }
+  return { stripped: working };
+}
+
+export function parseTaskInboxItem(
+  task: TaskResource,
+  profile: BabyProfile,
+  caregiverAuthor: string,
+  now: Date = new Date()
+): BabyRecord | null {
+  if (task.status === 'completed') return null;
+  const rawTitle = (task.title ?? '').trim();
+  const prefixMatch = rawTitle.match(/^\[(기록|입력)\]\s*(.+)$/);
+  if (!prefixMatch) return null;
+
+  const body = prefixMatch[2].trim();
+  if (!body) return null;
+
+  let baseNow = now;
+  if (task.updated) {
+    const parsedUpdated = new Date(task.updated);
+    if (!Number.isNaN(parsedUpdated.getTime())) {
+      baseNow = parsedUpdated;
+    }
+  }
+
+  const pipeParts = body
+    .split('|')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  let parsedTime: { startTime: string; endTime?: string } | null = null;
+  let categoryRaw = '';
+  let detailRaw = '';
+
+  if (pipeParts.length >= 3) {
+    parsedTime = parseInboxTimeRange(pipeParts[0], baseNow);
+    if (parsedTime) {
+      categoryRaw = pipeParts[1];
+      detailRaw = pipeParts.slice(2).join(' | ');
+    } else {
+      categoryRaw = pipeParts[0];
+      detailRaw = pipeParts.slice(1).join(' | ');
+    }
+  } else if (pipeParts.length === 2) {
+    parsedTime = parseInboxTimeRange(pipeParts[0], baseNow);
+    if (parsedTime) {
+      const tokens = pipeParts[1].split(/\s+/);
+      categoryRaw = tokens[0] ?? '';
+      detailRaw = tokens.slice(1).join(' ');
+    } else {
+      categoryRaw = pipeParts[0];
+      detailRaw = pipeParts[1];
+    }
+  } else {
+    // Space-separated fallback (optional leading YYYY-MM-DD HH:mm / HH:mm)
+    const leadDateTime = body.match(/^(\d{4}[-./]\d{1,2}[-./]\d{1,2}\s+\d{1,2}:\d{2}(?:\s*[~-]\s*(?:\d{4}[-./]\d{1,2}[-./]\d{1,2}\s+)?\d{1,2}:\d{2})?)\s+(.+)$/);
+    const leadTime = leadDateTime
+      ? null
+      : body.match(/^(\d{1,2}:\d{2}(?:\s*[~-]\s*\d{1,2}:\d{2})?)\s+(.+)$/);
+    if (leadDateTime) {
+      parsedTime = parseInboxTimeRange(leadDateTime[1], baseNow);
+      const tokens = leadDateTime[2].trim().split(/\s+/);
+      categoryRaw = tokens[0] ?? '';
+      detailRaw = tokens.slice(1).join(' ');
+    } else if (leadTime) {
+      parsedTime = parseInboxTimeRange(leadTime[1], baseNow);
+      const tokens = leadTime[2].trim().split(/\s+/);
+      categoryRaw = tokens[0] ?? '';
+      detailRaw = tokens.slice(1).join(' ');
+    } else {
+      const tokens = body.split(/\s+/);
+      categoryRaw = tokens[0] ?? '';
+      detailRaw = tokens.slice(1).join(' ');
+    }
+  }
+
+  if (!categoryRaw && !detailRaw) return null;
+
+  const startTime = parsedTime?.startTime ?? toLocalIsoMinute(baseNow);
+  const endTime = parsedTime?.endTime;
+  const startHour = parseInt(startTime.slice(11, 13), 10) || 0;
+
+  const { type, customLabel } = detectRecordType(categoryRaw, detailRaw, profile, startHour);
+  if (type === 'other' && !customLabel) return null;
+
+  // Deterministic timestamp across devices so concurrent ingestion converges identically
+  const deterministicUpdated =
+    task.updated && !Number.isNaN(new Date(task.updated).getTime())
+      ? new Date(task.updated).toISOString()
+      : new Date(startTime).toISOString();
+
+  const record: BabyRecord = {
+    id: `gtask_${task.id}`,
+    type,
+    startTime,
+    endTime,
+    customLabel: type === 'other' || type === 'custom_a' ? customLabel : undefined,
+    createdAt: deterministicUpdated,
+    updatedAt: deterministicUpdated,
+    createdBy: caregiverAuthor,
+    importHash: `gtask:${task.id}`,
+  };
+
+  let leftover = detailRaw.trim();
+
+  // Compute duration from explicit range first
+  if (endTime) {
+    const diffMin = Math.round(
+      (new Date(endTime).getTime() - new Date(startTime).getTime()) / 60000
+    );
+    if (diffMin >= 0) record.durationMin = diffMin;
+  }
+
+  // Extract category-specific metrics
+  if (type === 'breast') {
+    const leftM = leftover.match(/(?:왼쪽|좌)\s*(\d+)\s*분?/);
+    const rightM = leftover.match(/(?:오른쪽|우)\s*(\d+)\s*분?/);
+    if (leftM) {
+      record.leftMin = parseInt(leftM[1], 10);
+      leftover = leftover.replace(leftM[0], ' ');
+    }
+    if (rightM) {
+      record.rightMin = parseInt(rightM[1], 10);
+      leftover = leftover.replace(rightM[0], ' ');
+    }
+    if (/좌\s*[->→]\s*우/.test(leftover)) record.breastSide = 'left_then_right';
+    else if (/우\s*[->→]\s*좌/.test(leftover)) record.breastSide = 'right_then_left';
+    else if (record.leftMin && record.rightMin) record.breastSide = 'both';
+    else if (record.leftMin || /왼쪽|좌/.test(leftover)) record.breastSide = 'left';
+    else if (record.rightMin || /오른쪽|우/.test(leftover)) record.breastSide = 'right';
+
+    const durParsed = parseDurationFromText(leftover);
+    leftover = durParsed.stripped;
+    if (record.durationMin === undefined) {
+      if (record.leftMin || record.rightMin) {
+        record.durationMin = (record.leftMin ?? 0) + (record.rightMin ?? 0);
+      } else if (durParsed.durationMin !== undefined) {
+        record.durationMin = durParsed.durationMin;
+      }
+    }
+  } else if (type === 'pumping') {
+    const lVol = leftover.match(/(?:왼쪽|좌)\s*(\d+(?:\.\d+)?)\s*(?:ml|cc)?/i);
+    const rVol = leftover.match(/(?:오른쪽|우)\s*(\d+(?:\.\d+)?)\s*(?:ml|cc)?/i);
+    if (lVol) {
+      record.leftAmountMl = parseFloat(lVol[1]);
+      leftover = leftover.replace(lVol[0], ' ');
+    }
+    if (rVol) {
+      record.rightAmountMl = parseFloat(rVol[1]);
+      leftover = leftover.replace(rVol[0], ' ');
+    }
+    const totVol = leftover.match(/(\d+(?:\.\d+)?)\s*(ml|cc)/i);
+    if (totVol) {
+      record.amountMl = parseFloat(totVol[1]);
+      record.amountUnit = 'ml';
+      leftover = leftover.replace(totVol[0], ' ');
+    } else if (record.leftAmountMl !== undefined || record.rightAmountMl !== undefined) {
+      record.amountMl = (record.leftAmountMl ?? 0) + (record.rightAmountMl ?? 0);
+      record.amountUnit = 'ml';
+    }
+    const durParsed = parseDurationFromText(leftover);
+    leftover = durParsed.stripped;
+    if (record.durationMin === undefined && durParsed.durationMin !== undefined) {
+      record.durationMin = durParsed.durationMin;
+    }
+  } else if (type === 'formula' || type === 'pumped_feeding' || type === 'water') {
+    const volMatch = leftover.match(/(\d+(?:\.\d+)?)\s*(ml|cc)\b/i);
+    if (volMatch) {
+      record.amountMl = parseFloat(volMatch[1]);
+      record.amountUnit = 'ml';
+      leftover = leftover.replace(volMatch[0], ' ');
+    } else {
+      const bareNum = leftover.match(/^(\d+(?:\.\d+)?)(?:\s|$)/);
+      if (bareNum) {
+        record.amountMl = parseFloat(bareNum[1]);
+        record.amountUnit = 'ml';
+        leftover = leftover.replace(bareNum[0], ' ');
+      }
+    }
+  } else if (type === 'solid') {
+    const amtMatch = leftover.match(/(\d+(?:\.\d+)?)\s*(g|ml|cc)\b/i);
+    if (amtMatch) {
+      record.amountMl = parseFloat(amtMatch[1]);
+      record.amountUnit = amtMatch[2].toLowerCase() === 'g' ? 'g' : 'ml';
+      leftover = leftover.replace(amtMatch[0], ' ');
+    }
+    // Extract explicit bracket/paren memo first if present, treat remaining food phrases as foodItems
+    const extraMemoParts: string[] = [];
+    const bracketRe = /\[([^\]]+)\]/g;
+    leftover = leftover.replace(bracketRe, (_, inner: string) => {
+      if (inner.trim()) extraMemoParts.push(inner.trim());
+      return ' ';
+    });
+    const foods = leftover
+      .split(/[,/+]/)
+      .map((s) => s.trim())
+      .filter((s) => s && !/^\d+(?:\.\d+)?$/.test(s));
+    if (foods.length > 0) {
+      record.foodItems = foods;
+    }
+    leftover = extraMemoParts.join(' / ');
+  } else if (type === 'diaper') {
+    const diaperText = `${categoryRaw} ${leftover}`;
+    const hasPee = /소변|쉬야|쉬\b|오줌/.test(diaperText);
+    const hasPoop = /대변|응가|똥|황금변|연노랑|갈색변|녹변|흑변|혈변/.test(diaperText);
+    if ((hasPee && hasPoop) || /소변\s*\+\s*대변|대소변|둘\s*다/.test(diaperText)) {
+      record.diaperType = 'both';
+    } else if (hasPoop) {
+      record.diaperType = 'poop';
+    } else {
+      record.diaperType = 'pee';
+    }
+    const colorHex = mapStoolColorHex(diaperText);
+    if (colorHex) {
+      record.stoolColor = colorHex;
+      if (record.diaperType === 'pee') record.diaperType = 'poop';
+    }
+    leftover = leftover
+      .replace(/소변\s*\+\s*대변|대소변|둘\s*다|소변|대변|기저귀|쉬야|응가/g, ' ')
+      .replace(/황금변|연노랑변?|갈색변?|녹변|흑변|혈변/g, ' ')
+      .replace(/[+·/]+/g, ' ');
+  } else if (type === 'temperature') {
+    const tempMatch = leftover.match(/(3[4-9]|4[0-2])(?:\.(\d+))?\s*(?:도|°C|℃|C)?/i);
+    if (tempMatch) {
+      const val = parseFloat(tempMatch[2] ? `${tempMatch[1]}.${tempMatch[2]}` : tempMatch[1]);
+      if (val >= 34 && val <= 42.5) {
+        record.temperatureC = val;
+        leftover = leftover.replace(tempMatch[0], ' ');
+      }
+    }
+  } else if (type === 'growth') {
+    const wMatch = leftover.match(/(?:몸무게|체중)?\s*(\d+(?:\.\d+)?)\s*kg/i);
+    if (wMatch) {
+      record.weightKg = parseFloat(wMatch[1]);
+      leftover = leftover.replace(wMatch[0], ' ');
+    }
+    const headMatch = leftover.match(/(?:머리둘레|머리|두위)\s*(\d+(?:\.\d+)?)\s*cm/i);
+    if (headMatch) {
+      record.headCm = parseFloat(headMatch[1]);
+      leftover = leftover.replace(headMatch[0], ' ');
+    }
+    const hMatch = leftover.match(/(?:키|신장)?\s*(\d+(?:\.\d+)?)\s*cm/i);
+    if (hMatch) {
+      record.heightCm = parseFloat(hMatch[1]);
+      leftover = leftover.replace(hMatch[0], ' ');
+    }
+  } else {
+    // nap, night_sleep, bath, tummy_time, play, medication, custom_a, other
+    const durParsed = parseDurationFromText(leftover);
+    leftover = durParsed.stripped;
+    if (record.durationMin === undefined && durParsed.durationMin !== undefined) {
+      record.durationMin = durParsed.durationMin;
+    }
+  }
+
+  const cleanedLeftover = leftover.replace(/\s+/g, ' ').trim();
+  const noteText = (task.notes ?? '').trim();
+  const memoParts = [cleanedLeftover, noteText].filter(Boolean);
+  if (memoParts.length > 0) {
+    record.memo = memoParts.join(' · ');
+  }
+
+  return record;
+}
+
+export function ingestTasksInboxRecords(
+  existingTasks: TaskResource[],
+  existingRecords: BabyRecord[],
+  profile: BabyProfile,
+  caregiverAuthor: string,
+  now: Date = new Date()
+): TasksInboxIngestResult {
+  // Gate 1: include tombstones (deletedAt) so previously deleted gtask records are never resurrected
+  const existingIdSet = new Set<string>();
+  const existingHashSet = new Set<string>();
+  // Gate 2: active content signatures to avoid Gemini double-writes or duplicate manual entries
+  const activeContentKeys = new Set<string>();
+
+  for (const r of existingRecords) {
+    existingIdSet.add(r.id);
+    if (r.importHash) existingHashSet.add(r.importHash);
+    if (!r.deletedAt) activeContentKeys.add(recordContentKey(r));
+  }
+
+  const newRecords: BabyRecord[] = [];
+  const cleanupTaskIds: string[] = [];
+  const skippedTasks: string[] = [];
+
+  for (const task of existingTasks) {
+    if (task.status === 'completed') continue;
+    const title = (task.title ?? '').trim();
+    if (!/^\[(기록|입력)\]/.test(title)) continue;
+
+    const gtaskId = `gtask_${task.id}`;
+    const gtaskHash = `gtask:${task.id}`;
+
+    if (existingIdSet.has(gtaskId) || existingHashSet.has(gtaskHash)) {
+      cleanupTaskIds.push(task.id);
+      continue;
+    }
+
+    const parsed = parseTaskInboxItem(task, profile, caregiverAuthor, now);
+    if (!parsed) {
+      skippedTasks.push(title);
+      continue;
+    }
+
+    const contentKey = recordContentKey(parsed);
+    if (activeContentKeys.has(contentKey)) {
+      cleanupTaskIds.push(task.id);
+      continue;
+    }
+
+    existingIdSet.add(parsed.id);
+    if (parsed.importHash) existingHashSet.add(parsed.importHash);
+    activeContentKeys.add(contentKey);
+    newRecords.push(parsed);
+    cleanupTaskIds.push(task.id);
+  }
+
+  return { newRecords, cleanupTaskIds, skippedTasks };
 }
 
 export async function findOrCreateTaskList(
@@ -266,6 +873,44 @@ export async function findOrCreateTaskList(
   });
   const created = (await createRes.json()) as { id: string };
   return created.id;
+}
+
+export async function fetchTasksSnapshot(
+  token: string,
+  config: SyncConfig
+): Promise<TasksSnapshot> {
+  const tasksListId = await findOrCreateTaskList(token, config);
+  const tasksRes = await tasksFetch(
+    `${TASKS_API}/lists/${encodeURIComponent(tasksListId)}/tasks?showCompleted=true&showHidden=true&maxResults=100`,
+    token
+  );
+  const tasksData = (await tasksRes.json()) as { items?: TaskResource[] };
+  return {
+    tasksListId,
+    existingTasks: tasksData.items ?? [],
+  };
+}
+
+export async function deleteInboxTasks(
+  token: string,
+  listId: string,
+  taskIds: string[]
+): Promise<void> {
+  for (const id of taskIds) {
+    const res = await fetch(
+      `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(id)}`,
+      {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      }
+    );
+    if (!res.ok && res.status !== 404) {
+      const body = await res.text().catch(() => '');
+      throw new Error(`Google Tasks 삭제 오류 (${res.status}): ${body.slice(0, 180)}`);
+    }
+  }
 }
 
 async function upsertFixedTask(
@@ -317,15 +962,12 @@ export async function syncAgisiganTasks(
   records: BabyRecord[],
   schedules: ScheduleItem[],
   predictions: ParentingPrediction,
-  now: Date = new Date()
+  now: Date = new Date(),
+  prefetched?: TasksSnapshot
 ): Promise<{ tasksListId: string }> {
-  const listId = await findOrCreateTaskList(token, config);
-  const tasksRes = await tasksFetch(
-    `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks?showCompleted=true&showHidden=true&maxResults=100`,
-    token
-  );
-  const tasksData = (await tasksRes.json()) as { items?: TaskResource[] };
-  const existing = tasksData.items ?? [];
+  const snapshot = prefetched ?? (await fetchTasksSnapshot(token, config));
+  const listId = snapshot.tasksListId;
+  const existing = snapshot.existingTasks;
 
   const payload = buildTasksPayload(profile, records, schedules, predictions, now);
   await upsertFixedTask(

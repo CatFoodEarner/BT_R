@@ -4,6 +4,7 @@ import {
   getDefaultProfile,
   getMeta,
   getSyncConfig,
+  markMonthsDirty,
   monthKeyFromIso,
   saveSyncConfig,
   setMeta,
@@ -37,7 +38,13 @@ import {
   hasGrantedTasksScope,
   requestGoogleAccessToken,
 } from './googleAuth';
-import { syncAgisiganTasks } from './tasksSync';
+import {
+  deleteInboxTasks,
+  fetchTasksSnapshot,
+  ingestTasksInboxRecords,
+  syncAgisiganTasks,
+  type TasksSnapshot,
+} from './tasksSync';
 
 export function mergeRecordsLWW(local: BabyRecord[], incoming: BabyRecord[]): BabyRecord[] {
   const map = new Map<string, BabyRecord>();
@@ -114,6 +121,7 @@ export interface SyncProgressResult {
   pushedMonths: string[];
   aiDocUpdated: boolean;
   aiDocLink?: string;
+  ingestedFromTasks?: number;
 }
 
 function currentMonthKey(now = new Date()): string {
@@ -313,9 +321,43 @@ async function runSyncWithDriveInternal(opts?: {
   }
 
   const localAll = await db.records.toArray();
-  const mergedAll = mergeRecordsLWW(localAll, incomingRecords);
+  let mergedAll = mergeRecordsLWW(localAll, incomingRecords);
   if (incomingRecords.length > 0) {
     await db.records.bulkPut(mergedAll);
+  }
+
+  let profile = await getDefaultProfile();
+
+  // 1.5. Ingest Gemini voice/inbox records from Google Tasks ('[기록]' / '[입력]') before pushing to Drive
+  let prefetchedTasks: TasksSnapshot | undefined;
+  let tasksCleanupIds: string[] = [];
+  let ingestedFromTasks = 0;
+  let tasksListId = config.tasksListId;
+  let lastTasksSyncAt = config.lastTasksSyncAt;
+  let tasksSyncError: string | undefined;
+
+  if (config.tasksSyncEnabled !== false && hasGrantedTasksScope()) {
+    try {
+      prefetchedTasks = await fetchTasksSnapshot(token, config);
+      tasksListId = prefetchedTasks.tasksListId;
+      const ingestRes = ingestTasksInboxRecords(
+        prefetchedTasks.existingTasks,
+        mergedAll,
+        profile,
+        config.caregiverName || config.caregiverId
+      );
+      tasksCleanupIds = ingestRes.cleanupTaskIds;
+      if (ingestRes.newRecords.length > 0) {
+        mergedAll = mergeRecordsLWW(mergedAll, ingestRes.newRecords);
+        await db.records.bulkPut(ingestRes.newRecords);
+        await markMonthsDirty(
+          Array.from(new Set(ingestRes.newRecords.map((r) => monthKeyFromIso(r.startTime))))
+        );
+        ingestedFromTasks = ingestRes.newRecords.length;
+      }
+    } catch (err) {
+      tasksSyncError = err instanceof Error ? err.message : String(err);
+    }
   }
 
   // 2. Push dirty months to caregiver-scoped delta or archive
@@ -366,7 +408,6 @@ async function runSyncWithDriveInternal(opts?: {
   }
 
   // 3. Profile sync
-  let profile = await getDefaultProfile();
   const remoteProfileFile = fileMap.get('profile.json');
   const dirtyProfile = await getMeta<boolean>('dirtyProfile', false);
   if (remoteProfileFile && remoteProfileFile.modifiedTime !== lastRemoteTimes['profile.json']) {
@@ -503,6 +544,7 @@ async function runSyncWithDriveInternal(opts?: {
     opts?.forceAiDoc ||
     pushedMonths.length > 0 ||
     incomingRecords.length > 0 ||
+    ingestedFromTasks > 0 ||
     dirtySchedules ||
     !aiDocId ||
     !aiQuickDocId;
@@ -617,24 +659,32 @@ async function runSyncWithDriveInternal(opts?: {
     }
   }
 
-  // 9. Sync Google Tasks (1-hop ultra-fast lookup in '아기시간' list)
-  let tasksListId = config.tasksListId;
-  let lastTasksSyncAt = config.lastTasksSyncAt;
-  let tasksSyncError: string | undefined;
-
-  if (config.tasksSyncEnabled !== false && (shouldUpdateAi || !lastTasksSyncAt)) {
+  // 9. Sync Google Tasks (1-hop ultra-fast lookup in '아기시간' list) & clean up ingested inbox tasks
+  if (
+    config.tasksSyncEnabled !== false &&
+    (shouldUpdateAi || !lastTasksSyncAt || tasksCleanupIds.length > 0)
+  ) {
     if (hasGrantedTasksScope()) {
       try {
-        const tasksRes = await syncAgisiganTasks(
-          token,
-          config,
-          profile,
-          mergedAll,
-          mergedScheds,
-          predictions
-        );
-        tasksListId = tasksRes.tasksListId;
+        if (shouldUpdateAi || !lastTasksSyncAt) {
+          const tasksRes = await syncAgisiganTasks(
+            token,
+            config,
+            profile,
+            mergedAll,
+            mergedScheds,
+            predictions,
+            new Date(),
+            prefetchedTasks
+          );
+          tasksListId = tasksRes.tasksListId;
+        }
+        // Only delete inbox tasks after Drive push (Step 2) and summary task upsert succeeded
+        if (tasksCleanupIds.length > 0 && tasksListId) {
+          await deleteInboxTasks(token, tasksListId, tasksCleanupIds);
+        }
         lastTasksSyncAt = new Date().toISOString();
+        tasksSyncError = undefined;
       } catch (err) {
         tasksSyncError = err instanceof Error ? err.message : String(err);
       }
@@ -667,5 +717,6 @@ async function runSyncWithDriveInternal(opts?: {
     pushedMonths,
     aiDocUpdated,
     aiDocLink,
+    ingestedFromTasks,
   };
 }

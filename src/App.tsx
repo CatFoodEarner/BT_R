@@ -97,9 +97,12 @@ export function App() {
     setIsSyncing(true);
     try {
       const res = await syncWithDrive({ interactive, forceAiDoc, forceConsent: false });
-      setSyncMessage(
-        `동기화 완료 (${res.pushedMonths.length ? `${res.pushedMonths.length}개월 전송` : '최신 상태'})`
-      );
+      const parts: string[] = [];
+      if (res.ingestedFromTasks && res.ingestedFromTasks > 0) {
+        parts.push(`Tasks 기록 ${res.ingestedFromTasks}건 반영`);
+      }
+      parts.push(res.pushedMonths.length ? `${res.pushedMonths.length}개월 전송` : '최신 상태');
+      setSyncMessage(`동기화 완료 (${parts.join(' · ')})`);
       const updatedCfg = await getSyncConfig();
       setSyncConfig(updatedCfg);
     } catch (err) {

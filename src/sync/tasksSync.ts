@@ -239,14 +239,26 @@ export interface TaskResource {
   updated?: string;
 }
 
+export interface TasksCleanupTarget {
+  listId: string;
+  taskId: string;
+}
+
 export interface TasksSnapshot {
   tasksListId: string;
   existingTasks: TaskResource[];
+  defaultTasks?: TaskResource[];
 }
 
 export interface TasksInboxIngestResult {
   newRecords: BabyRecord[];
   cleanupTaskIds: string[];
+  skippedTasks: string[];
+}
+
+export interface TasksSnapshotIngestResult {
+  newRecords: BabyRecord[];
+  cleanupTargets: TasksCleanupTarget[];
   skippedTasks: string[];
 }
 
@@ -843,6 +855,45 @@ export function ingestTasksInboxRecords(
   return { newRecords, cleanupTaskIds, skippedTasks };
 }
 
+export function ingestTasksInboxFromSnapshot(
+  snapshot: TasksSnapshot,
+  existingRecords: BabyRecord[],
+  profile: BabyProfile,
+  caregiverAuthor: string,
+  now: Date = new Date()
+): TasksSnapshotIngestResult {
+  const firstRes = ingestTasksInboxRecords(
+    snapshot.existingTasks,
+    existingRecords,
+    profile,
+    caregiverAuthor,
+    now
+  );
+  const cleanupTargets: TasksCleanupTarget[] = firstRes.cleanupTaskIds.map((taskId) => ({
+    listId: snapshot.tasksListId,
+    taskId,
+  }));
+  const newRecords = [...firstRes.newRecords];
+  const skippedTasks = [...firstRes.skippedTasks];
+
+  if (snapshot.tasksListId !== '@default' && snapshot.defaultTasks && snapshot.defaultTasks.length > 0) {
+    const secondRes = ingestTasksInboxRecords(
+      snapshot.defaultTasks,
+      [...existingRecords, ...firstRes.newRecords],
+      profile,
+      caregiverAuthor,
+      now
+    );
+    newRecords.push(...secondRes.newRecords);
+    for (const taskId of secondRes.cleanupTaskIds) {
+      cleanupTargets.push({ listId: '@default', taskId });
+    }
+    skippedTasks.push(...secondRes.skippedTasks);
+  }
+
+  return { newRecords, cleanupTargets, skippedTasks };
+}
+
 export async function findOrCreateTaskList(
   token: string,
   config: SyncConfig
@@ -885,20 +936,35 @@ export async function fetchTasksSnapshot(
     token
   );
   const tasksData = (await tasksRes.json()) as { items?: TaskResource[] };
+
+  let defaultTasks: TaskResource[] | undefined;
+  if (tasksListId !== '@default') {
+    try {
+      const defRes = await tasksFetch(
+        `${TASKS_API}/lists/@default/tasks?showCompleted=false&maxResults=100`,
+        token
+      );
+      const defData = (await defRes.json()) as { items?: TaskResource[] };
+      defaultTasks = defData.items ?? [];
+    } catch {
+      defaultTasks = [];
+    }
+  }
+
   return {
     tasksListId,
     existingTasks: tasksData.items ?? [],
+    defaultTasks,
   };
 }
 
 export async function deleteInboxTasks(
   token: string,
-  listId: string,
-  taskIds: string[]
+  targets: TasksCleanupTarget[]
 ): Promise<void> {
-  for (const id of taskIds) {
+  for (const { listId, taskId } of targets) {
     const res = await fetch(
-      `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(id)}`,
+      `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(taskId)}`,
       {
         method: 'DELETE',
         headers: {

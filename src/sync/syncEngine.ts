@@ -41,8 +41,9 @@ import {
 import {
   deleteInboxTasks,
   fetchTasksSnapshot,
-  ingestTasksInboxRecords,
+  ingestTasksInboxFromSnapshot,
   syncAgisiganTasks,
+  type TasksCleanupTarget,
   type TasksSnapshot,
 } from './tasksSync';
 
@@ -330,7 +331,7 @@ async function runSyncWithDriveInternal(opts?: {
 
   // 1.5. Ingest Gemini voice/inbox records from Google Tasks ('[기록]' / '[입력]') before pushing to Drive
   let prefetchedTasks: TasksSnapshot | undefined;
-  let tasksCleanupIds: string[] = [];
+  let tasksCleanupTargets: TasksCleanupTarget[] = [];
   let ingestedFromTasks = 0;
   let tasksListId = config.tasksListId;
   let lastTasksSyncAt = config.lastTasksSyncAt;
@@ -340,13 +341,13 @@ async function runSyncWithDriveInternal(opts?: {
     try {
       prefetchedTasks = await fetchTasksSnapshot(token, config);
       tasksListId = prefetchedTasks.tasksListId;
-      const ingestRes = ingestTasksInboxRecords(
-        prefetchedTasks.existingTasks,
+      const ingestRes = ingestTasksInboxFromSnapshot(
+        prefetchedTasks,
         mergedAll,
         profile,
         config.caregiverName || config.caregiverId
       );
-      tasksCleanupIds = ingestRes.cleanupTaskIds;
+      tasksCleanupTargets = ingestRes.cleanupTargets;
       if (ingestRes.newRecords.length > 0) {
         mergedAll = mergeRecordsLWW(mergedAll, ingestRes.newRecords);
         await db.records.bulkPut(ingestRes.newRecords);
@@ -662,7 +663,7 @@ async function runSyncWithDriveInternal(opts?: {
   // 9. Sync Google Tasks (1-hop ultra-fast lookup in '아기시간' list) & clean up ingested inbox tasks
   if (
     config.tasksSyncEnabled !== false &&
-    (shouldUpdateAi || !lastTasksSyncAt || tasksCleanupIds.length > 0)
+    (shouldUpdateAi || !lastTasksSyncAt || tasksCleanupTargets.length > 0)
   ) {
     if (hasGrantedTasksScope()) {
       try {
@@ -680,8 +681,8 @@ async function runSyncWithDriveInternal(opts?: {
           tasksListId = tasksRes.tasksListId;
         }
         // Only delete inbox tasks after Drive push (Step 2) and summary task upsert succeeded
-        if (tasksCleanupIds.length > 0 && tasksListId) {
-          await deleteInboxTasks(token, tasksListId, tasksCleanupIds);
+        if (tasksCleanupTargets.length > 0) {
+          await deleteInboxTasks(token, tasksCleanupTargets);
         }
         lastTasksSyncAt = new Date().toISOString();
         tasksSyncError = undefined;

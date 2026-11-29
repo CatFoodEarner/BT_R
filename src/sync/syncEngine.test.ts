@@ -13,9 +13,11 @@ import { buildCalendarPlan } from './calendarSync';
 import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
 import {
   buildTasksPayload,
+  ingestTasksInboxFromSnapshot,
   ingestTasksInboxRecords,
   parseTaskInboxItem,
   type TaskResource,
+  type TasksSnapshot,
 } from './tasksSync';
 
 function makeRec(overrides: Partial<BabyRecord>): BabyRecord {
@@ -453,5 +455,45 @@ describe('Google Tasks [기록] inbox parser & deduplication', () => {
     expect(devA[0].id).toBe(devB[0].id);
     expect(devA[0].updatedAt).toBe(devB[0].updatedAt);
     expect(mergeRecordsLWW(devA, devB)).toHaveLength(1);
+  });
+
+  it('ingests [기록] tasks from @default fallback list and deduplicates across both lists', () => {
+    const snapshot: TasksSnapshot = {
+      tasksListId: 'list_agisigan',
+      existingTasks: [
+        { id: 'sum1', title: '[아기시간] 아기 지금현황 · 오늘·어제 요약', status: 'needsAction' },
+        {
+          id: 'list_dup',
+          title: '[기록] 2026-11-29 15:10 | 분유 | 150ml',
+          updated: '2026-11-29T06:10:00.000Z',
+        },
+      ],
+      defaultTasks: [
+        { id: 'personal1', title: '기저귀 주문하기', status: 'needsAction' },
+        {
+          id: 'def_only',
+          title: '[기록] 2026-11-29 15:15 | 물 | 30ml',
+          updated: '2026-11-29T06:15:00.000Z',
+        },
+        {
+          id: 'def_dup',
+          title: '[기록] 2026-11-29 15:10 | 분유 | 150ml',
+          updated: '2026-11-29T06:11:00.000Z',
+        },
+      ],
+    };
+
+    const res = ingestTasksInboxFromSnapshot(snapshot, [], profile, 'mom', now);
+
+    expect(res.newRecords).toHaveLength(2);
+    expect(res.newRecords.map((r) => `${r.type}:${r.amountMl}`).sort()).toEqual([
+      'formula:150',
+      'water:30',
+    ]);
+    expect(res.cleanupTargets).toEqual([
+      { listId: 'list_agisigan', taskId: 'list_dup' },
+      { listId: '@default', taskId: 'def_only' },
+      { listId: '@default', taskId: 'def_dup' },
+    ]);
   });
 });

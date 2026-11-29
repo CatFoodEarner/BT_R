@@ -54,6 +54,7 @@ export function App() {
   });
   const [isSyncing, setIsSyncing] = useState(false);
   const [syncMessage, setSyncMessage] = useState('');
+  const [tokenActive, setTokenActive] = useState(() => Boolean(getCachedAccessToken()));
   const syncTimerRef = useRef<number | null>(null);
 
   const records = useLiveQuery(() => db.records.toArray(), [], [] as BabyRecord[]);
@@ -73,6 +74,7 @@ export function App() {
     await getDefaultProfile();
     const cfg = await getSyncConfig();
     setSyncConfig(cfg);
+    setTokenActive(Boolean(getCachedAccessToken()));
     const savedDark = await getMeta<boolean>('darkMode', false);
     setDarkMode(savedDark);
     document.documentElement.classList.toggle('dark', savedDark);
@@ -92,7 +94,9 @@ export function App() {
   const runSync = useCallback(async (interactive = false, forceAiDoc = false) => {
     const cfg = await getSyncConfig();
     if (!cfg.clientId || !cfg.userEmail) return;
-    if (!interactive && !getCachedAccessToken()) return;
+    const hasToken = Boolean(getCachedAccessToken());
+    setTokenActive(hasToken);
+    if (!interactive && !hasToken) return;
 
     setIsSyncing(true);
     try {
@@ -108,8 +112,10 @@ export function App() {
       setSyncMessage(`동기화 완료 (${parts.join(' · ')})`);
       const updatedCfg = await getSyncConfig();
       setSyncConfig(updatedCfg);
+      setTokenActive(Boolean(getCachedAccessToken()));
     } catch (err) {
       setSyncMessage(`동기화 대기: ${err instanceof Error ? err.message : '오프라인'}`);
+      setTokenActive(Boolean(getCachedAccessToken()));
     } finally {
       setIsSyncing(false);
     }
@@ -129,17 +135,26 @@ export function App() {
     };
   }, [runSync]);
 
-  // Periodic pull & visibility resume sync while authenticated
+  // Immediate cold-start sync + resume/online pull + 20s periodic pull
   useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') runSync(false, false);
+    const triggerIfVisible = () => {
+      setTokenActive(Boolean(getCachedAccessToken()));
+      if (document.visibilityState === 'visible') {
+        runSync(false, false);
+      }
     };
-    document.addEventListener('visibilitychange', onVisible);
-    const interval = window.setInterval(() => {
-      if (document.visibilityState === 'visible') runSync(false, false);
-    }, 20000);
+
+    triggerIfVisible();
+
+    document.addEventListener('visibilitychange', triggerIfVisible);
+    window.addEventListener('focus', triggerIfVisible);
+    window.addEventListener('online', triggerIfVisible);
+    const interval = window.setInterval(triggerIfVisible, 20000);
+
     return () => {
-      document.removeEventListener('visibilitychange', onVisible);
+      document.removeEventListener('visibilitychange', triggerIfVisible);
+      window.removeEventListener('focus', triggerIfVisible);
+      window.removeEventListener('online', triggerIfVisible);
       window.clearInterval(interval);
     };
   }, [runSync]);
@@ -193,8 +208,20 @@ export function App() {
                   {profile.name} {daysOld ? `D+${daysOld}` : ''}
                 </span>
               </div>
-              <div className="text-[10px] text-[var(--text-secondary)] truncate">
-                {syncConfig.userEmail ? syncMessage || 'Google Drive 연동됨' : '로컬 저장 모드 (0ms)'}
+              <div className="text-[10px] truncate">
+                {syncConfig.userEmail ? (
+                  !tokenActive && !isSyncing ? (
+                    <span className="text-amber-600 dark:text-amber-400 font-semibold">
+                      세션 만료 · 구름 아이콘 눌러 동기화
+                    </span>
+                  ) : (
+                    <span className="text-[var(--text-secondary)]">
+                      {syncMessage || 'Google Drive 연동됨'}
+                    </span>
+                  )
+                ) : (
+                  <span className="text-[var(--text-secondary)]">로컬 저장 모드 (0ms)</span>
+                )}
               </div>
             </div>
           </div>
@@ -203,13 +230,28 @@ export function App() {
             <button
               type="button"
               onClick={() => (syncConfig.userEmail ? runSync(true, false) : setTab('settings'))}
-              className="p-2 rounded-xl app-subtle text-[var(--text-secondary)] hover:text-[var(--accent-primary)]"
-              title="Google Drive 동기화"
+              className={`relative p-2 rounded-xl app-subtle text-[var(--text-secondary)] hover:text-[var(--accent-primary)] ${
+                syncConfig.userEmail && !tokenActive && !isSyncing
+                  ? 'ring-1 ring-amber-400/70'
+                  : ''
+              }`}
+              title={
+                syncConfig.userEmail && !tokenActive && !isSyncing
+                  ? '세션 만료 · 클릭하여 Google 동기화'
+                  : 'Google Drive 동기화'
+              }
             >
               {isSyncing ? (
                 <RefreshCw size={16} className="animate-spin text-[var(--accent-primary)]" />
               ) : syncConfig.userEmail ? (
-                <Cloud size={16} className="text-emerald-500" />
+                tokenActive ? (
+                  <Cloud size={16} className="text-emerald-500" />
+                ) : (
+                  <>
+                    <Cloud size={16} className="text-amber-500" />
+                    <span className="absolute top-1.5 right-1.5 w-1.5 h-1.5 rounded-full bg-amber-500" />
+                  </>
+                )
               ) : (
                 <CloudOff size={16} />
               )}

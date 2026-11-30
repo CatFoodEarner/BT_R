@@ -128,6 +128,8 @@ export interface SyncConfig {
   clientId: string;
   folderId: string;
   folderName: string;
+  syncFolderId?: string;
+  photosFolderId?: string;
   caregiverId: string;
   caregiverName: string;
   userEmail?: string;

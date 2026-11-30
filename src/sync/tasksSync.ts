@@ -930,31 +930,55 @@ export async function fetchTasksSnapshot(
   token: string,
   config: SyncConfig
 ): Promise<TasksSnapshot> {
-  const tasksListId = await findOrCreateTaskList(token, config);
-  const tasksRes = await tasksFetch(
-    `${TASKS_API}/lists/${encodeURIComponent(tasksListId)}/tasks?showCompleted=true&showHidden=true&maxResults=100`,
-    token
-  );
-  const tasksData = (await tasksRes.json()) as { items?: TaskResource[] };
+  const fetchListTasks = async (listId: string, showCompleted: boolean) => {
+    const res = await tasksFetch(
+      `${TASKS_API}/lists/${encodeURIComponent(
+        listId
+      )}/tasks?showCompleted=${showCompleted}&showHidden=${showCompleted}&maxResults=100`,
+      token
+    );
+    const data = (await res.json()) as { items?: TaskResource[] };
+    return data.items ?? [];
+  };
 
-  let defaultTasks: TaskResource[] | undefined;
-  if (tasksListId !== '@default') {
+  // Fast path: cached dedicated tasksListId -> fetch dedicated & @default in parallel without pre-check GET
+  if (config.tasksTarget !== 'default' && config.tasksListId && config.tasksListId !== '@default') {
+    const cachedId = config.tasksListId;
     try {
-      const defRes = await tasksFetch(
-        `${TASKS_API}/lists/@default/tasks?showCompleted=false&maxResults=100`,
-        token
-      );
-      const defData = (await defRes.json()) as { items?: TaskResource[] };
-      defaultTasks = defData.items ?? [];
+      const [existingTasks, defaultTasks] = await Promise.all([
+        fetchListTasks(cachedId, true),
+        fetchListTasks('@default', false).catch(() => [] as TaskResource[]),
+      ]);
+      return {
+        tasksListId: cachedId,
+        existingTasks,
+        defaultTasks,
+      };
     } catch {
-      defaultTasks = [];
+      // Cached list ID may have been deleted; fall through to re-resolve
     }
+  }
+
+  const tasksListId = await findOrCreateTaskList(token, {
+    ...config,
+    tasksListId: config.tasksTarget === 'default' ? '@default' : undefined,
+  });
+
+  if (tasksListId !== '@default') {
+    const [existingTasks, defaultTasks] = await Promise.all([
+      fetchListTasks(tasksListId, true),
+      fetchListTasks('@default', false).catch(() => [] as TaskResource[]),
+    ]);
+    return {
+      tasksListId,
+      existingTasks,
+      defaultTasks,
+    };
   }
 
   return {
     tasksListId,
-    existingTasks: tasksData.items ?? [],
-    defaultTasks,
+    existingTasks: await fetchListTasks(tasksListId, true),
   };
 }
 
@@ -962,21 +986,24 @@ export async function deleteInboxTasks(
   token: string,
   targets: TasksCleanupTarget[]
 ): Promise<void> {
-  for (const { listId, taskId } of targets) {
-    const res = await fetch(
-      `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(taskId)}`,
-      {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+  if (targets.length === 0) return;
+  await Promise.all(
+    targets.map(async ({ listId, taskId }) => {
+      const res = await fetch(
+        `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(taskId)}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      if (!res.ok && res.status !== 404) {
+        const body = await res.text().catch(() => '');
+        throw new Error(`Google Tasks 삭제 오류 (${res.status}): ${body.slice(0, 180)}`);
       }
-    );
-    if (!res.ok && res.status !== 404) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`Google Tasks 삭제 오류 (${res.status}): ${body.slice(0, 180)}`);
-    }
-  }
+    })
+  );
 }
 
 async function upsertFixedTask(
@@ -992,33 +1019,36 @@ async function upsertFixedTask(
   );
 
   const primary = matches[0];
-  // Remove any accidental duplicates
-  for (let i = 1; i < matches.length; i++) {
-    await tasksFetch(
-      `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(matches[i].id)}`,
-      token,
-      { method: 'DELETE' }
-    ).catch(() => {});
-  }
+  const dupCleanup =
+    matches.length > 1
+      ? Promise.all(
+          matches.slice(1).map((dup) =>
+            tasksFetch(
+              `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(dup.id)}`,
+              token,
+              { method: 'DELETE' }
+            ).catch(() => {})
+          )
+        )
+      : Promise.resolve();
 
-  if (!primary) {
-    await tasksFetch(`${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks`, token, {
-      method: 'POST',
-      body: JSON.stringify({ title, notes, status: 'needsAction' }),
-    });
-    return;
-  }
-
-  if (primary.title !== title || (primary.notes ?? '') !== notes) {
-    await tasksFetch(
-      `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(primary.id)}`,
-      token,
-      {
-        method: 'PATCH',
+  const upsertOp = !primary
+    ? tasksFetch(`${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks`, token, {
+        method: 'POST',
         body: JSON.stringify({ title, notes, status: 'needsAction' }),
-      }
-    );
-  }
+      })
+    : primary.title !== title || (primary.notes ?? '') !== notes
+      ? tasksFetch(
+          `${TASKS_API}/lists/${encodeURIComponent(listId)}/tasks/${encodeURIComponent(primary.id)}`,
+          token,
+          {
+            method: 'PATCH',
+            body: JSON.stringify({ title, notes, status: 'needsAction' }),
+          }
+        )
+      : Promise.resolve();
+
+  await Promise.all([dupCleanup, upsertOp]);
 }
 
 export async function syncAgisiganTasks(
@@ -1036,22 +1066,24 @@ export async function syncAgisiganTasks(
   const existing = snapshot.existingTasks;
 
   const payload = buildTasksPayload(profile, records, schedules, predictions, now);
-  await upsertFixedTask(
-    token,
-    listId,
-    existing,
-    '지금현황',
-    payload.statusTitle,
-    payload.statusNotes
-  );
-  await upsertFixedTask(
-    token,
-    listId,
-    existing,
-    '최근 14일',
-    payload.statsTitle,
-    payload.statsNotes
-  );
+  await Promise.all([
+    upsertFixedTask(
+      token,
+      listId,
+      existing,
+      '지금현황',
+      payload.statusTitle,
+      payload.statusNotes
+    ),
+    upsertFixedTask(
+      token,
+      listId,
+      existing,
+      '최근 14일',
+      payload.statsTitle,
+      payload.statsNotes
+    ),
+  ]);
 
   return { tasksListId: listId };
 }

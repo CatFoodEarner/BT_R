@@ -22,6 +22,7 @@ import {
   fetchCalendarInboxSnapshot,
   ingestCalendarInboxEvents,
   syncAgisiganCalendar,
+  type CalendarInboxSnapshot,
   type CalendarInboxTarget,
 } from './calendarSync';
 import {
@@ -283,129 +284,199 @@ async function runSyncWithDriveInternal(opts?: {
     opts?.interactive ?? false,
     opts?.forceConsent ?? false
   );
-  const rootFiles = await listFilesInFolder(token, config.folderId);
 
-  // Ensure sync/ and photos/ subfolders
-  let syncFolder = rootFiles.find(
-    (f) => f.name === 'sync' && f.mimeType === 'application/vnd.google-apps.folder'
-  );
-  if (!syncFolder) {
-    syncFolder = await findOrCreateFolder(token, 'sync', config.folderId);
-  }
-  let photosFolder = rootFiles.find(
-    (f) => f.name === 'photos' && f.mimeType === 'application/vnd.google-apps.folder'
-  );
-  if (!photosFolder) {
-    photosFolder = await findOrCreateFolder(token, 'photos', config.folderId);
-  }
+  // Deduplicated root folder listing (only called when subfolder/AI doc IDs are not yet cached)
+  let rootFilesCache: DriveFileMeta[] | null = null;
+  let rootFilesPromise: Promise<DriveFileMeta[]> | null = null;
+  const getRootFiles = () => {
+    if (rootFilesCache) return Promise.resolve(rootFilesCache);
+    if (!rootFilesPromise) {
+      rootFilesPromise = listFilesInFolder(token, config.folderId).then((files) => {
+        rootFilesCache = files;
+        return files;
+      });
+    }
+    return rootFilesPromise;
+  };
 
-  const syncFiles = await listFilesInFolder(token, syncFolder.id);
+  const resolveAndListSubfolder = async (
+    cachedId: string | undefined,
+    name: string
+  ): Promise<{ folderId: string; files: DriveFileMeta[] }> => {
+    if (cachedId) {
+      try {
+        const files = await listFilesInFolder(token, cachedId);
+        return { folderId: cachedId, files };
+      } catch {
+        // Cached subfolder ID may no longer exist; fall back to root discovery
+      }
+    }
+    const rootFiles = await getRootFiles();
+    let folder = rootFiles.find(
+      (f) => f.name === name && f.mimeType === 'application/vnd.google-apps.folder'
+    );
+    if (!folder) {
+      folder = await findOrCreateFolder(token, name, config.folderId);
+    }
+    const files = await listFilesInFolder(token, folder.id);
+    return { folderId: folder.id, files };
+  };
+
+  // Wave 1: Parallel folder listing + remote Calendar/Tasks inbox discovery + local DB reads
+  let calendarId = config.calendarId;
+  let lastCalendarSyncAt = config.lastCalendarSyncAt;
+  let calendarSyncError: string | undefined;
+  let tasksListId = config.tasksListId;
+  let lastTasksSyncAt = config.lastTasksSyncAt;
+  let tasksSyncError: string | undefined;
+
+  const calFetchPromise: Promise<CalendarInboxSnapshot | undefined> =
+    config.calendarSyncEnabled !== false && hasGrantedCalendarScope()
+      ? fetchCalendarInboxSnapshot(token, config).catch((err) => {
+          calendarSyncError = err instanceof Error ? err.message : String(err);
+          return undefined;
+        })
+      : Promise.resolve(undefined);
+
+  const tasksFetchPromise: Promise<TasksSnapshot | undefined> =
+    config.tasksSyncEnabled !== false && hasGrantedTasksScope()
+      ? fetchTasksSnapshot(token, config).catch((err) => {
+          tasksSyncError = err instanceof Error ? err.message : String(err);
+          return undefined;
+        })
+      : Promise.resolve(undefined);
+
+  const [
+    syncDirRes,
+    photosDirRes,
+    prefetchedCal,
+    prefetchedTasks,
+    lastRemoteTimes,
+    localAll,
+    initialProfile,
+  ] = await Promise.all([
+    resolveAndListSubfolder(config.syncFolderId, 'sync'),
+    resolveAndListSubfolder(config.photosFolderId, 'photos'),
+    calFetchPromise,
+    tasksFetchPromise,
+    getMeta<Record<string, string>>('remoteFileModifiedTimes', {}),
+    db.records.toArray(),
+    getDefaultProfile(),
+  ]);
+
+  const syncFolderId = syncDirRes.folderId;
+  const syncFiles = syncDirRes.files;
+  const photosFolderId = photosDirRes.folderId;
+  const photoFiles = photosDirRes.files;
+  let profile = initialProfile;
+
   const fileMap = new Map<string, DriveFileMeta>();
   for (const f of syncFiles) fileMap.set(f.name, f);
 
-  // 1. Pull remote records (archives + all caregivers' deltas whose modifiedTime changed)
-  const lastRemoteTimes = await getMeta<Record<string, string>>('remoteFileModifiedTimes', {});
+  // 1. Parallel pull of changed remote records (archives + all caregivers' deltas)
   const nextRemoteTimes: Record<string, string> = { ...lastRemoteTimes };
   const incomingRecords: BabyRecord[] = [];
   const ourDeltaPrefix = `delta_${config.caregiverId}_`;
 
-  for (const f of syncFiles) {
+  const recordFilesToDownload = syncFiles.filter((f) => {
     const isArchive = f.name.startsWith('archive_') && f.name.endsWith('.json');
     const isDelta = f.name.startsWith('delta_') && f.name.endsWith('.json');
-    if (!isArchive && !isDelta) continue;
-    // Skip re-downloading unchanged files
-    if (f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime) continue;
+    if (!isArchive && !isDelta) return false;
+    return !(f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime);
+  });
 
-    try {
-      const text = await downloadFileText(token, f.id);
-      const parsed = JSON.parse(text) as BabyRecord[];
-      if (Array.isArray(parsed)) {
-        incomingRecords.push(...parsed);
-      }
-      if (f.modifiedTime) nextRemoteTimes[f.name] = f.modifiedTime;
-    } catch {
-      // Ignore malformed individual remote file so rest of sync proceeds
-    }
+  if (recordFilesToDownload.length > 0) {
+    await Promise.all(
+      recordFilesToDownload.map(async (f) => {
+        try {
+          const text = await downloadFileText(token, f.id);
+          const parsed = JSON.parse(text) as BabyRecord[];
+          if (Array.isArray(parsed)) {
+            incomingRecords.push(...parsed);
+          }
+          if (f.modifiedTime) nextRemoteTimes[f.name] = f.modifiedTime;
+        } catch {
+          // Ignore malformed individual remote file so rest of sync proceeds
+        }
+      })
+    );
   }
 
-  const localAll = await db.records.toArray();
   let mergedAll = mergeRecordsLWW(localAll, incomingRecords);
   if (incomingRecords.length > 0) {
     await db.records.bulkPut(mergedAll);
   }
 
-  let profile = await getDefaultProfile();
-
-  // 1.5. Ingest Gemini inbox records from Google Calendar & Google Tasks ('[기록]' / '[입력]') before pushing to Drive
-  let calendarId = config.calendarId;
-  let lastCalendarSyncAt = config.lastCalendarSyncAt;
-  let calendarSyncError: string | undefined;
+  // 1.5. Ingest Gemini inbox records from Calendar & Tasks snapshots before pushing to Drive
   let calendarCleanupTargets: CalendarInboxTarget[] = [];
   let ingestedFromCalendar = 0;
-
-  if (config.calendarSyncEnabled !== false && hasGrantedCalendarScope()) {
-    try {
-      const calSnapshot = await fetchCalendarInboxSnapshot(token, config);
-      if (config.calendarTarget !== 'primary') {
-        calendarId = calSnapshot.primaryCalendarId;
-      }
-      const calIngest = ingestCalendarInboxEvents(
-        calSnapshot,
-        mergedAll,
-        profile,
-        config.caregiverName || config.caregiverId
+  if (prefetchedCal) {
+    if (config.calendarTarget !== 'primary') {
+      calendarId = prefetchedCal.primaryCalendarId;
+    }
+    const calIngest = ingestCalendarInboxEvents(
+      prefetchedCal,
+      mergedAll,
+      profile,
+      config.caregiverName || config.caregiverId
+    );
+    calendarCleanupTargets = calIngest.cleanupTargets;
+    if (calIngest.newRecords.length > 0) {
+      mergedAll = mergeRecordsLWW(mergedAll, calIngest.newRecords);
+      await db.records.bulkPut(calIngest.newRecords);
+      await markMonthsDirty(
+        Array.from(new Set(calIngest.newRecords.map((r) => monthKeyFromIso(r.startTime))))
       );
-      calendarCleanupTargets = calIngest.cleanupTargets;
-      if (calIngest.newRecords.length > 0) {
-        mergedAll = mergeRecordsLWW(mergedAll, calIngest.newRecords);
-        await db.records.bulkPut(calIngest.newRecords);
-        await markMonthsDirty(
-          Array.from(new Set(calIngest.newRecords.map((r) => monthKeyFromIso(r.startTime))))
-        );
-        ingestedFromCalendar = calIngest.newRecords.length;
-      }
-    } catch (err) {
-      calendarSyncError = err instanceof Error ? err.message : String(err);
+      ingestedFromCalendar = calIngest.newRecords.length;
     }
   }
 
-  let prefetchedTasks: TasksSnapshot | undefined;
   let tasksCleanupTargets: TasksCleanupTarget[] = [];
   let ingestedFromTasks = 0;
-  let tasksListId = config.tasksListId;
-  let lastTasksSyncAt = config.lastTasksSyncAt;
-  let tasksSyncError: string | undefined;
-
-  if (config.tasksSyncEnabled !== false && hasGrantedTasksScope()) {
-    try {
-      prefetchedTasks = await fetchTasksSnapshot(token, config);
-      tasksListId = prefetchedTasks.tasksListId;
-      const ingestRes = ingestTasksInboxFromSnapshot(
-        prefetchedTasks,
-        mergedAll,
-        profile,
-        config.caregiverName || config.caregiverId
+  if (prefetchedTasks) {
+    tasksListId = prefetchedTasks.tasksListId;
+    const ingestRes = ingestTasksInboxFromSnapshot(
+      prefetchedTasks,
+      mergedAll,
+      profile,
+      config.caregiverName || config.caregiverId
+    );
+    tasksCleanupTargets = ingestRes.cleanupTargets;
+    if (ingestRes.newRecords.length > 0) {
+      mergedAll = mergeRecordsLWW(mergedAll, ingestRes.newRecords);
+      await db.records.bulkPut(ingestRes.newRecords);
+      await markMonthsDirty(
+        Array.from(new Set(ingestRes.newRecords.map((r) => monthKeyFromIso(r.startTime))))
       );
-      tasksCleanupTargets = ingestRes.cleanupTargets;
-      if (ingestRes.newRecords.length > 0) {
-        mergedAll = mergeRecordsLWW(mergedAll, ingestRes.newRecords);
-        await db.records.bulkPut(ingestRes.newRecords);
-        await markMonthsDirty(
-          Array.from(new Set(ingestRes.newRecords.map((r) => monthKeyFromIso(r.startTime))))
-        );
-        ingestedFromTasks = ingestRes.newRecords.length;
-      }
-    } catch (err) {
-      tasksSyncError = err instanceof Error ? err.message : String(err);
+      ingestedFromTasks = ingestRes.newRecords.length;
     }
   }
 
-  // 2. Push dirty months to caregiver-scoped delta or archive
-  const dirtyMonths = await getMeta<string[]>('dirtyMonths', []);
+  // Wave 2: Parallel push of dirty months, profile, schedules, live timers, and photos
+  const [
+    dirtyMonths,
+    dirtyProfile,
+    localScheds,
+    dirtySchedules,
+    allLocalTimers,
+    dirtyTimer,
+    localPhotos,
+  ] = await Promise.all([
+    getMeta<string[]>('dirtyMonths', []),
+    getMeta<boolean>('dirtyProfile', false),
+    db.schedules.toArray(),
+    getMeta<boolean>('dirtySchedules', false),
+    db.liveTimers.toArray(),
+    getMeta<boolean>('dirtyTimer', false),
+    db.photos.toArray(),
+  ]);
+
   const curMonth = currentMonthKey();
   const pushedMonths: string[] = [];
+  let mergedScheds = localScheds;
 
-  if (dirtyMonths.length > 0) {
+  const dirtyMonthsTrack = async () => {
+    if (dirtyMonths.length === 0) return;
     const byMonth = new Map<string, BabyRecord[]>();
     for (const r of mergedAll) {
       const mk = monthKeyFromIso(r.startTime);
@@ -414,166 +485,194 @@ async function runSyncWithDriveInternal(opts?: {
       byMonth.set(mk, arr);
     }
 
-    for (const mk of dirtyMonths) {
-      const monthRecs = byMonth.get(mk) ?? [];
-      if (mk === curMonth) {
-        // Only write our own caregiver delta file so spouse files are never overwritten
-        const myRecs = monthRecs.filter(
-          (r) => r.createdBy === config.caregiverId || r.createdBy === config.caregiverName || r.createdBy === 'babytime_import'
-        );
-        const fileName = `${ourDeltaPrefix}${mk}.json`;
-        const upserted = await upsertJsonFile(
-          token,
-          syncFolder.id,
-          fileName,
-          myRecs,
-          fileMap.get(fileName)?.id
-        );
-        if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
-      } else {
-        // Historical month: upload consolidated archive if changed
-        const fileName = `archive_${mk}.json`;
-        const upserted = await upsertJsonFile(
-          token,
-          syncFolder.id,
-          fileName,
-          monthRecs,
-          fileMap.get(fileName)?.id
-        );
-        if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
-      }
-      pushedMonths.push(mk);
-    }
-    await clearDirtyMonths(pushedMonths);
-  }
-
-  // 3. Profile sync
-  const remoteProfileFile = fileMap.get('profile.json');
-  const dirtyProfile = await getMeta<boolean>('dirtyProfile', false);
-  if (remoteProfileFile && remoteProfileFile.modifiedTime !== lastRemoteTimes['profile.json']) {
-    try {
-      const rp = JSON.parse(await downloadFileText(token, remoteProfileFile.id)) as BabyProfile;
-      if (rp.updatedAt > profile.updatedAt) {
-        profile = { ...rp, id: 'default' };
-        await db.profiles.put(profile);
-      }
-      if (remoteProfileFile.modifiedTime) {
-        nextRemoteTimes['profile.json'] = remoteProfileFile.modifiedTime;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  if (dirtyProfile || !remoteProfileFile) {
-    const up = await upsertJsonFile(
-      token,
-      syncFolder.id,
-      'profile.json',
-      profile,
-      remoteProfileFile?.id
-    );
-    if (up.modifiedTime) nextRemoteTimes['profile.json'] = up.modifiedTime;
-    await setMeta('dirtyProfile', false);
-  }
-
-  // 4. Schedules sync
-  const remoteSchedFile = fileMap.get('schedules.json');
-  const localScheds = await db.schedules.toArray();
-  let mergedScheds = localScheds;
-  if (remoteSchedFile && remoteSchedFile.modifiedTime !== lastRemoteTimes['schedules.json']) {
-    try {
-      const rs = JSON.parse(await downloadFileText(token, remoteSchedFile.id)) as ScheduleItem[];
-      mergedScheds = mergeSchedulesLWW(localScheds, rs);
-      await db.schedules.bulkPut(mergedScheds);
-      if (remoteSchedFile.modifiedTime) {
-        nextRemoteTimes['schedules.json'] = remoteSchedFile.modifiedTime;
-      }
-    } catch {
-      // ignore
-    }
-  }
-  const dirtySchedules = await getMeta<boolean>('dirtySchedules', false);
-  if (dirtySchedules || !remoteSchedFile) {
-    const up = await upsertJsonFile(
-      token,
-      syncFolder.id,
-      'schedules.json',
-      mergedScheds,
-      remoteSchedFile?.id
-    );
-    if (up.modifiedTime) nextRemoteTimes['schedules.json'] = up.modifiedTime;
-    await setMeta('dirtySchedules', false);
-  }
-
-  // 5. Live timers sync (caregiver-scoped)
-  const myTimerName = `live_timer_${config.caregiverId}.json`;
-  const allLocalTimers = await db.liveTimers.toArray();
-  const myTimers = allLocalTimers.filter((t) => t.caregiverId === config.caregiverId);
-  const dirtyTimer = await getMeta<boolean>('dirtyTimer', false);
-  if (dirtyTimer) {
-    const up = await upsertJsonFile(
-      token,
-      syncFolder.id,
-      myTimerName,
-      myTimers,
-      fileMap.get(myTimerName)?.id
-    );
-    if (up.modifiedTime) nextRemoteTimes[myTimerName] = up.modifiedTime;
-    await setMeta('dirtyTimer', false);
-  }
-  for (const f of syncFiles) {
-    if (f.name.startsWith('live_timer_') && f.name !== myTimerName && f.name.endsWith('.json')) {
-      if (f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime) continue;
-      try {
-        const partnerTimers = JSON.parse(await downloadFileText(token, f.id)) as LiveTimer[];
-        // Replace partner timers from that file
-        const cgId = f.name.replace('live_timer_', '').replace('.json', '');
-        const existingPartner = allLocalTimers.filter((t) => t.caregiverId === cgId);
-        for (const old of existingPartner) {
-          if (!partnerTimers.some((p) => p.id === old.id)) {
-            await db.liveTimers.delete(old.id);
-          }
+    await Promise.all(
+      dirtyMonths.map(async (mk) => {
+        const monthRecs = byMonth.get(mk) ?? [];
+        if (mk === curMonth) {
+          // Only write our own caregiver delta file so spouse files are never overwritten
+          const myRecs = monthRecs.filter(
+            (r) =>
+              r.createdBy === config.caregiverId ||
+              r.createdBy === config.caregiverName ||
+              r.createdBy === 'babytime_import'
+          );
+          const fileName = `${ourDeltaPrefix}${mk}.json`;
+          const upserted = await upsertJsonFile(
+            token,
+            syncFolderId,
+            fileName,
+            myRecs,
+            fileMap.get(fileName)?.id
+          );
+          if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
+        } else {
+          // Historical month: upload consolidated archive
+          const fileName = `archive_${mk}.json`;
+          const upserted = await upsertJsonFile(
+            token,
+            syncFolderId,
+            fileName,
+            monthRecs,
+            fileMap.get(fileName)?.id
+          );
+          if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
         }
-        if (partnerTimers.length > 0) await db.liveTimers.bulkPut(partnerTimers);
-        if (f.modifiedTime) nextRemoteTimes[f.name] = f.modifiedTime;
+        pushedMonths.push(mk);
+      })
+    );
+    await clearDirtyMonths(pushedMonths);
+  };
+
+  const profileTrack = async () => {
+    const remoteProfileFile = fileMap.get('profile.json');
+    if (remoteProfileFile && remoteProfileFile.modifiedTime !== lastRemoteTimes['profile.json']) {
+      try {
+        const rp = JSON.parse(await downloadFileText(token, remoteProfileFile.id)) as BabyProfile;
+        if (rp.updatedAt > profile.updatedAt) {
+          profile = { ...rp, id: 'default' };
+          await db.profiles.put(profile);
+        }
+        if (remoteProfileFile.modifiedTime) {
+          nextRemoteTimes['profile.json'] = remoteProfileFile.modifiedTime;
+        }
       } catch {
         // ignore
       }
     }
-  }
-
-  // 6. Sync photos (upload missing local photos, pull missing remote photos referenced in recent records)
-  const photoFiles = await listFilesInFolder(token, photosFolder.id);
-  const remotePhotoMap = new Map<string, DriveFileMeta>();
-  for (const pf of photoFiles) remotePhotoMap.set(pf.name, pf);
-
-  const localPhotos = await db.photos.toArray();
-  for (const lp of localPhotos) {
-    const remoteName = lp.id.includes('.') ? lp.id : `${lp.id}.jpg`;
-    if (!remotePhotoMap.has(remoteName)) {
-      const blob = await dataUrlToBlob(lp.dataUrl);
-      await upsertBinaryFile(token, photosFolder.id, remoteName, blob, lp.mimeType);
+    if (dirtyProfile || !remoteProfileFile) {
+      const up = await upsertJsonFile(
+        token,
+        syncFolderId,
+        'profile.json',
+        profile,
+        remoteProfileFile?.id
+      );
+      if (up.modifiedTime) nextRemoteTimes['profile.json'] = up.modifiedTime;
+      await setMeta('dirtyProfile', false);
     }
-  }
-  const localPhotoIds = new Set(localPhotos.map((p) => p.id));
-  for (const pf of photoFiles) {
-    if (!localPhotoIds.has(pf.name)) {
+  };
+
+  const schedulesTrack = async () => {
+    const remoteSchedFile = fileMap.get('schedules.json');
+    if (remoteSchedFile && remoteSchedFile.modifiedTime !== lastRemoteTimes['schedules.json']) {
       try {
-        const blob = await downloadFileBlob(token, pf.id);
-        const dataUrl = await blobToDataUrl(blob);
-        await db.photos.put({
-          id: pf.name,
-          dataUrl,
-          mimeType: pf.mimeType || 'image/jpeg',
-          updatedAt: pf.modifiedTime || new Date().toISOString(),
-        });
+        const rs = JSON.parse(await downloadFileText(token, remoteSchedFile.id)) as ScheduleItem[];
+        mergedScheds = mergeSchedulesLWW(localScheds, rs);
+        await db.schedules.bulkPut(mergedScheds);
+        if (remoteSchedFile.modifiedTime) {
+          nextRemoteTimes['schedules.json'] = remoteSchedFile.modifiedTime;
+        }
       } catch {
-        // ignore individual photo download error
+        // ignore
       }
     }
-  }
+    if (dirtySchedules || !remoteSchedFile) {
+      const up = await upsertJsonFile(
+        token,
+        syncFolderId,
+        'schedules.json',
+        mergedScheds,
+        remoteSchedFile?.id
+      );
+      if (up.modifiedTime) nextRemoteTimes['schedules.json'] = up.modifiedTime;
+      await setMeta('dirtySchedules', false);
+    }
+  };
 
-  // 7. Update Gemini-readable Google Docs (Quick + Detailed) & Google Sheet
+  const liveTimersTrack = async () => {
+    const myTimerName = `live_timer_${config.caregiverId}.json`;
+    const myTimers = allLocalTimers.filter((t) => t.caregiverId === config.caregiverId);
+
+    const pushTimerOp = dirtyTimer
+      ? upsertJsonFile(
+          token,
+          syncFolderId,
+          myTimerName,
+          myTimers,
+          fileMap.get(myTimerName)?.id
+        ).then(async (up) => {
+          if (up.modifiedTime) nextRemoteTimes[myTimerName] = up.modifiedTime;
+          await setMeta('dirtyTimer', false);
+        })
+      : Promise.resolve();
+
+    const partnerFiles = syncFiles.filter(
+      (f) =>
+        f.name.startsWith('live_timer_') &&
+        f.name !== myTimerName &&
+        f.name.endsWith('.json') &&
+        !(f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime)
+    );
+
+    const pullTimersOp = Promise.all(
+      partnerFiles.map(async (f) => {
+        try {
+          const partnerTimers = JSON.parse(await downloadFileText(token, f.id)) as LiveTimer[];
+          const cgId = f.name.replace('live_timer_', '').replace('.json', '');
+          const existingPartner = allLocalTimers.filter((t) => t.caregiverId === cgId);
+          for (const old of existingPartner) {
+            if (!partnerTimers.some((p) => p.id === old.id)) {
+              await db.liveTimers.delete(old.id);
+            }
+          }
+          if (partnerTimers.length > 0) await db.liveTimers.bulkPut(partnerTimers);
+          if (f.modifiedTime) nextRemoteTimes[f.name] = f.modifiedTime;
+        } catch {
+          // ignore
+        }
+      })
+    );
+
+    await Promise.all([pushTimerOp, pullTimersOp]);
+  };
+
+  const photosTrack = async () => {
+    const remotePhotoMap = new Map<string, DriveFileMeta>();
+    for (const pf of photoFiles) remotePhotoMap.set(pf.name, pf);
+    const localPhotoIds = new Set(localPhotos.map((p) => p.id));
+
+    const uploadOps = localPhotos
+      .filter((lp) => {
+        const remoteName = lp.id.includes('.') ? lp.id : `${lp.id}.jpg`;
+        return !remotePhotoMap.has(remoteName);
+      })
+      .map(async (lp) => {
+        const remoteName = lp.id.includes('.') ? lp.id : `${lp.id}.jpg`;
+        const blob = await dataUrlToBlob(lp.dataUrl);
+        await upsertBinaryFile(token, photosFolderId, remoteName, blob, lp.mimeType);
+      });
+
+    const downloadOps = photoFiles
+      .filter((pf) => !localPhotoIds.has(pf.name))
+      .map(async (pf) => {
+        try {
+          const blob = await downloadFileBlob(token, pf.id);
+          const dataUrl = await blobToDataUrl(blob);
+          await db.photos.put({
+            id: pf.name,
+            dataUrl,
+            mimeType: pf.mimeType || 'image/jpeg',
+            updatedAt: pf.modifiedTime || new Date().toISOString(),
+          });
+        } catch {
+          // ignore individual photo download error
+        }
+      });
+
+    if (uploadOps.length > 0 || downloadOps.length > 0) {
+      await Promise.all([...uploadOps, ...downloadOps]);
+    }
+  };
+
+  await Promise.all([
+    dirtyMonthsTrack(),
+    profileTrack(),
+    schedulesTrack(),
+    liveTimersTrack(),
+    photosTrack(),
+  ]);
+
+  // Wave 3: Parallel AI Docs/Sheet + Google Calendar + Google Tasks (runs AFTER Wave 2 Drive push succeeds!)
   let aiDocUpdated = false;
   let aiDocLink: string | undefined;
   let aiDocId = config.aiDocId;
@@ -588,163 +687,187 @@ async function runSyncWithDriveInternal(opts?: {
     ingestedFromCalendar > 0 ||
     dirtySchedules ||
     !aiDocId ||
-    !aiQuickDocId;
+    !aiQuickDocId ||
+    !aiSheetId;
 
   const predictions = computePredictions(mergedAll);
 
-  if (shouldUpdateAi) {
+  const upsertWithSelfHeal = async (
+    existingId: string | undefined,
+    uploader: (id?: string) => Promise<DriveFileMeta>
+  ): Promise<DriveFileMeta> => {
+    try {
+      return await uploader(existingId);
+    } catch (err) {
+      if (existingId) {
+        return uploader(undefined);
+      }
+      throw err;
+    }
+  };
+
+  const aiDocsTrack = async () => {
+    if (!shouldUpdateAi) return;
     const quickDocName = `[${profile.name}] 아기시간 지금현황`;
     const docName = `[${profile.name}] 육아 상세기록 (최근14일)`;
     const legacyDocName = `[${profile.name}] 육아 현황 및 최근 기록 (AI용)`;
     const sheetName = `[${profile.name}] 일별 육아 통계 (AI용)`;
 
-    const existingQuickDoc =
-      rootFiles.find((f) => f.id === aiQuickDocId) ||
-      rootFiles.find(
+    let fetchedRootForDocs: DriveFileMeta[] | null = rootFilesCache;
+    if (!aiQuickDocId || !aiDocId || !aiSheetId) {
+      fetchedRootForDocs = await getRootFiles();
+    }
+
+    const existingQuickId =
+      aiQuickDocId ||
+      fetchedRootForDocs?.find(
         (f) => f.name === quickDocName && f.mimeType === 'application/vnd.google-apps.document'
-      );
-    const existingDoc =
-      rootFiles.find((f) => f.id === aiDocId) ||
-      rootFiles.find(
+      )?.id;
+    const existingDocId =
+      aiDocId ||
+      fetchedRootForDocs?.find(
         (f) =>
           (f.name === docName || f.name === legacyDocName) &&
           f.mimeType === 'application/vnd.google-apps.document'
-      );
-    const existingSheet =
-      rootFiles.find((f) => f.id === aiSheetId) ||
-      rootFiles.find(
+      )?.id;
+    const existingSheetId =
+      aiSheetId ||
+      fetchedRootForDocs?.find(
         (f) => f.name === sheetName && f.mimeType === 'application/vnd.google-apps.spreadsheet'
-      );
+      )?.id;
 
     const quickHtml = buildAiQuickSnapshotHtml(profile, mergedAll, mergedScheds, predictions);
-    const quickRes = await upsertGoogleDocFromHtml(
-      token,
-      config.folderId,
-      quickDocName,
-      quickHtml,
-      existingQuickDoc?.id
-    );
-    aiQuickDocId = quickRes.id;
-
     const html = buildAiSummaryHtml(profile, mergedAll, mergedScheds, predictions);
-    const docRes = await upsertGoogleDocFromHtml(
-      token,
-      config.folderId,
-      docName,
-      html,
-      existingDoc?.id
-    );
+    const csv = buildDailyStatsCsv(mergedAll);
+
+    const [quickRes, docRes, sheetRes] = await Promise.all([
+      upsertWithSelfHeal(existingQuickId, (id) =>
+        upsertGoogleDocFromHtml(token, config.folderId, quickDocName, quickHtml, id)
+      ),
+      upsertWithSelfHeal(existingDocId, (id) =>
+        upsertGoogleDocFromHtml(token, config.folderId, docName, html, id)
+      ),
+      upsertWithSelfHeal(existingSheetId, (id) =>
+        upsertGoogleSheetFromCsv(token, config.folderId, sheetName, csv, id)
+      ),
+    ]);
+
+    aiQuickDocId = quickRes.id;
     aiDocId = docRes.id;
     aiDocLink = docRes.webViewLink;
-
-    const csv = buildDailyStatsCsv(mergedAll);
-    const sheetRes = await upsertGoogleSheetFromCsv(
-      token,
-      config.folderId,
-      sheetName,
-      csv,
-      existingSheet?.id
-    );
     aiSheetId = sheetRes.id;
 
-    // Clean up any accidental duplicate Drive docs created by earlier concurrent syncs
-    await trashDuplicateRootFiles(
-      token,
-      rootFiles,
-      aiQuickDocId,
-      [quickDocName],
-      'application/vnd.google-apps.document'
-    );
-    await trashDuplicateRootFiles(
-      token,
-      rootFiles,
-      aiDocId,
-      [docName, legacyDocName],
-      'application/vnd.google-apps.document'
-    );
-    await trashDuplicateRootFiles(
-      token,
-      rootFiles,
-      aiSheetId,
-      [sheetName],
-      'application/vnd.google-apps.spreadsheet'
-    );
+    if (fetchedRootForDocs) {
+      await Promise.all([
+        trashDuplicateRootFiles(
+          token,
+          fetchedRootForDocs,
+          aiQuickDocId,
+          [quickDocName],
+          'application/vnd.google-apps.document'
+        ),
+        trashDuplicateRootFiles(
+          token,
+          fetchedRootForDocs,
+          aiDocId,
+          [docName, legacyDocName],
+          'application/vnd.google-apps.document'
+        ),
+        trashDuplicateRootFiles(
+          token,
+          fetchedRootForDocs,
+          aiSheetId,
+          [sheetName],
+          'application/vnd.google-apps.spreadsheet'
+        ),
+      ]);
+    }
 
     aiDocUpdated = true;
-  }
+  };
 
-  // 8. Sync dedicated (or primary) Google Calendar for OK Google / Gemini Live queries & clean up ingested inbox events
-  if (
-    config.calendarSyncEnabled !== false &&
-    (shouldUpdateAi || !lastCalendarSyncAt || calendarCleanupTargets.length > 0)
-  ) {
-    if (hasGrantedCalendarScope()) {
-      try {
-        if (shouldUpdateAi || !lastCalendarSyncAt) {
-          const calRes = await syncAgisiganCalendar(
-            token,
-            config,
-            profile,
-            mergedAll,
-            mergedScheds,
-            predictions
-          );
-          calendarId = calRes.calendarId;
-        }
-        // Only delete inbox events after Drive push (Step 2) and Calendar summary upsert succeeded
-        if (calendarCleanupTargets.length > 0) {
-          await deleteCalendarInboxEvents(token, calendarCleanupTargets);
-        }
-        lastCalendarSyncAt = new Date().toISOString();
-        calendarSyncError = undefined;
-      } catch (err) {
-        calendarSyncError = err instanceof Error ? err.message : String(err);
-      }
-    } else {
+  const calendarTrack = async () => {
+    if (
+      config.calendarSyncEnabled === false ||
+      (!shouldUpdateAi && lastCalendarSyncAt && calendarCleanupTargets.length === 0)
+    ) {
+      return;
+    }
+    if (!hasGrantedCalendarScope()) {
       calendarSyncError =
         'Google 로그인 동의 화면에서 Google Calendar 권한 체크박스를 선택해 주시면 OK Google/제미나이 라이브 연동이 활성화됩니다.';
+      return;
     }
-  }
-
-  // 9. Sync Google Tasks (1-hop ultra-fast lookup in '아기시간' list) & clean up ingested inbox tasks
-  if (
-    config.tasksSyncEnabled !== false &&
-    (shouldUpdateAi || !lastTasksSyncAt || tasksCleanupTargets.length > 0)
-  ) {
-    if (hasGrantedTasksScope()) {
-      try {
-        if (shouldUpdateAi || !lastTasksSyncAt) {
-          const tasksRes = await syncAgisiganTasks(
-            token,
-            config,
-            profile,
-            mergedAll,
-            mergedScheds,
-            predictions,
-            new Date(),
-            prefetchedTasks
-          );
-          tasksListId = tasksRes.tasksListId;
-        }
-        // Only delete inbox tasks after Drive push (Step 2) and summary task upsert succeeded
-        if (tasksCleanupTargets.length > 0) {
-          await deleteInboxTasks(token, tasksCleanupTargets);
-        }
-        lastTasksSyncAt = new Date().toISOString();
-        tasksSyncError = undefined;
-      } catch (err) {
-        tasksSyncError = err instanceof Error ? err.message : String(err);
+    try {
+      if (shouldUpdateAi || !lastCalendarSyncAt) {
+        const calRes = await syncAgisiganCalendar(
+          token,
+          config,
+          profile,
+          mergedAll,
+          mergedScheds,
+          predictions,
+          new Date(),
+          prefetchedCal
+        );
+        calendarId = calRes.calendarId;
       }
-    } else {
+      // Only delete inbox events after Wave 2 Drive push and Calendar summary upsert succeeded
+      if (calendarCleanupTargets.length > 0) {
+        await deleteCalendarInboxEvents(token, calendarCleanupTargets);
+      }
+      lastCalendarSyncAt = new Date().toISOString();
+      calendarSyncError = undefined;
+    } catch (err) {
+      calendarSyncError = err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  const tasksTrack = async () => {
+    if (
+      config.tasksSyncEnabled === false ||
+      (!shouldUpdateAi && lastTasksSyncAt && tasksCleanupTargets.length === 0)
+    ) {
+      return;
+    }
+    if (!hasGrantedTasksScope()) {
       tasksSyncError =
         'Google 로그인 동의 화면에서 Google Tasks 권한 체크박스를 선택해 주시면 1홉 초고속 조회가 활성화됩니다.';
+      return;
     }
-  }
+    try {
+      if (shouldUpdateAi || !lastTasksSyncAt) {
+        const tasksRes = await syncAgisiganTasks(
+          token,
+          config,
+          profile,
+          mergedAll,
+          mergedScheds,
+          predictions,
+          new Date(),
+          prefetchedTasks
+        );
+        tasksListId = tasksRes.tasksListId;
+      }
+      // Only delete inbox tasks after Wave 2 Drive push and summary task upsert succeeded
+      if (tasksCleanupTargets.length > 0) {
+        await deleteInboxTasks(token, tasksCleanupTargets);
+      }
+      lastTasksSyncAt = new Date().toISOString();
+      tasksSyncError = undefined;
+    } catch (err) {
+      tasksSyncError = err instanceof Error ? err.message : String(err);
+    }
+  };
+
+  await Promise.all([aiDocsTrack(), calendarTrack(), tasksTrack()]);
 
   const syncedAt = new Date().toISOString();
   await setMeta('remoteFileModifiedTimes', nextRemoteTimes);
   await saveSyncConfig({
     ...config,
+    syncFolderId,
+    photosFolderId,
     aiDocId,
     aiQuickDocId,
     aiSheetId,

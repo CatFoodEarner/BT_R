@@ -456,70 +456,87 @@ export async function syncAgisiganCalendar(
   records: BabyRecord[],
   schedules: ScheduleItem[],
   predictions: ParentingPrediction,
-  now: Date = new Date()
+  now: Date = new Date(),
+  prefetched?: CalendarInboxSnapshot
 ): Promise<{ calendarId: string; updatedCount: number; deletedDuplicates: number }> {
   let calendarId = 'primary';
   let deletedDuplicates = 0;
+  let existingItems: CalendarEventResource[];
 
-  if (config.calendarTarget !== 'primary') {
-    calendarId = await findOrCreateAgisiganCalendar(
-      token,
-      config.calendarId,
-      config.calendarName || '아기시간'
-    );
-    const cleanup = await cleanupDuplicateAgisiganCalendars(
-      token,
-      calendarId,
-      config.calendarName || '아기시간'
-    );
-    if (cleanup.keepId) calendarId = cleanup.keepId;
-    deletedDuplicates = cleanup.deletedCount;
+  if (prefetched) {
+    calendarId = prefetched.primaryCalendarId;
+    existingItems = prefetched.dedicatedEvents;
+  } else {
+    if (config.calendarTarget !== 'primary') {
+      calendarId = await findOrCreateAgisiganCalendar(
+        token,
+        config.calendarId,
+        config.calendarName || '아기시간'
+      );
+      if (!config.calendarId) {
+        const cleanup = await cleanupDuplicateAgisiganCalendars(
+          token,
+          calendarId,
+          config.calendarName || '아기시간'
+        );
+        if (cleanup.keepId) calendarId = cleanup.keepId;
+        deletedDuplicates = cleanup.deletedCount;
+      }
+    }
+
+    const timeMin = toRfc3339Local(subDays(now, 35));
+    const timeMax = toRfc3339Local(addDays(now, 7));
+    const listUrl = `${CALENDAR_API}/calendars/${encodeURIComponent(
+      calendarId
+    )}/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(
+      timeMax
+    )}&singleEvents=true&maxResults=250`;
+
+    const existingRes = await calFetch(listUrl, token);
+    const existingData = (await existingRes.json()) as { items?: CalendarEventResource[] };
+    existingItems = existingData.items ?? [];
   }
 
-  const timeMin = toRfc3339Local(subDays(now, 35));
-  const timeMax = toRfc3339Local(addDays(now, 7));
-  const listUrl = `${CALENDAR_API}/calendars/${encodeURIComponent(
-    calendarId
-  )}/events?timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(
-    timeMax
-  )}&singleEvents=true&maxResults=250`;
-
-  const existingRes = await calFetch(listUrl, token);
-  const existingData = (await existingRes.json()) as { items?: CalendarEventResource[] };
   const existingByKey = new Map<string, CalendarEventResource>();
-  for (const item of existingData.items ?? []) {
+  for (const item of existingItems) {
     const k = item.extendedProperties?.private?.agisiganKey;
     if (k) existingByKey.set(k, item);
   }
 
   const planned = buildCalendarPlan(profile, records, schedules, predictions, now);
-  let updatedCount = 0;
+  const ops: Promise<Response>[] = [];
 
   for (const ev of planned) {
     const match = existingByKey.get(ev.agisiganKey);
     const payload = eventBodyFromPlan(ev);
     if (!match) {
-      await calFetch(`${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events`, token, {
-        method: 'POST',
-        body: JSON.stringify(payload),
-      });
-      updatedCount += 1;
-    } else if (eventNeedsUpdate(match, ev)) {
-      await calFetch(
-        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(
-          match.id
-        )}`,
-        token,
-        {
-          method: 'PATCH',
+      ops.push(
+        calFetch(`${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events`, token, {
+          method: 'POST',
           body: JSON.stringify(payload),
-        }
+        })
       );
-      updatedCount += 1;
+    } else if (eventNeedsUpdate(match, ev)) {
+      ops.push(
+        calFetch(
+          `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(
+            match.id
+          )}`,
+          token,
+          {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          }
+        )
+      );
     }
   }
 
-  return { calendarId, updatedCount, deletedDuplicates };
+  if (ops.length > 0) {
+    await Promise.all(ops);
+  }
+
+  return { calendarId, updatedCount: ops.length, deletedDuplicates };
 }
 
 const SLEEP_EVENT_TYPES = new Set(['nap', 'night_sleep']);
@@ -717,41 +734,64 @@ export async function fetchCalendarInboxSnapshot(
   config: SyncConfig,
   now: Date = new Date()
 ): Promise<CalendarInboxSnapshot> {
-  let primaryCalendarId = 'primary';
-  if (config.calendarTarget !== 'primary') {
-    primaryCalendarId = await findOrCreateAgisiganCalendar(
-      token,
-      config.calendarId,
-      config.calendarName || '아기시간'
-    );
-  }
-
-  const timeMin = toRfc3339Local(subDays(now, 14));
-  const timeMax = toRfc3339Local(addDays(now, 2));
-  const query = `timeMin=${encodeURIComponent(timeMin)}&timeMax=${encodeURIComponent(
-    timeMax
+  const dedQuery = `timeMin=${encodeURIComponent(
+    toRfc3339Local(subDays(now, 35))
+  )}&timeMax=${encodeURIComponent(
+    toRfc3339Local(addDays(now, 7))
+  )}&singleEvents=true&maxResults=250`;
+  const primQuery = `timeMin=${encodeURIComponent(
+    toRfc3339Local(subDays(now, 14))
+  )}&timeMax=${encodeURIComponent(
+    toRfc3339Local(addDays(now, 2))
   )}&singleEvents=true&maxResults=250`;
 
-  const mainRes = await calFetch(
-    `${CALENDAR_API}/calendars/${encodeURIComponent(primaryCalendarId)}/events?${query}`,
-    token
-  );
-  const mainData = (await mainRes.json()) as { items?: CalendarEventResource[] };
+  const fetchEvents = async (calId: string, query: string) => {
+    const res = await calFetch(
+      `${CALENDAR_API}/calendars/${encodeURIComponent(calId)}/events?${query}`,
+      token
+    );
+    const data = (await res.json()) as { items?: CalendarEventResource[] };
+    return data.items ?? [];
+  };
 
-  let primaryEvents: CalendarEventResource[] | undefined;
-  if (primaryCalendarId !== 'primary') {
+  // Fast path: cached dedicated calendarId -> fetch dedicated & primary in parallel without GET /calendars/{id}
+  if (config.calendarTarget !== 'primary' && config.calendarId) {
+    const cachedId = config.calendarId;
     try {
-      const pRes = await calFetch(`${CALENDAR_API}/calendars/primary/events?${query}`, token);
-      const pData = (await pRes.json()) as { items?: CalendarEventResource[] };
-      primaryEvents = pData.items ?? [];
+      const [dedicatedEvents, primaryEvents] = await Promise.all([
+        fetchEvents(cachedId, dedQuery),
+        fetchEvents('primary', primQuery).catch(() => [] as CalendarEventResource[]),
+      ]);
+      return {
+        primaryCalendarId: cachedId,
+        dedicatedEvents,
+        primaryEvents,
+      };
     } catch {
-      primaryEvents = [];
+      // Cached calendar ID may have been deleted; fall through to re-resolve
     }
   }
 
+  if (config.calendarTarget === 'primary') {
+    return {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: await fetchEvents('primary', dedQuery),
+    };
+  }
+
+  const primaryCalendarId = await findOrCreateAgisiganCalendar(
+    token,
+    undefined,
+    config.calendarName || '아기시간'
+  );
+  const [dedicatedEvents, primaryEvents] = await Promise.all([
+    fetchEvents(primaryCalendarId, dedQuery),
+    fetchEvents('primary', primQuery).catch(() => [] as CalendarEventResource[]),
+  ]);
+
   return {
     primaryCalendarId,
-    dedicatedEvents: mainData.items ?? [],
+    dedicatedEvents,
     primaryEvents,
   };
 }
@@ -760,21 +800,24 @@ export async function deleteCalendarInboxEvents(
   token: string,
   targets: CalendarInboxTarget[]
 ): Promise<void> {
-  for (const { calendarId, eventId } of targets) {
-    const res = await fetch(
-      `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(
-        eventId
-      )}`,
-      {
-        method: 'DELETE',
-        headers: {
-          Authorization: `Bearer ${token}`,
-        },
+  if (targets.length === 0) return;
+  await Promise.all(
+    targets.map(async ({ calendarId, eventId }) => {
+      const res = await fetch(
+        `${CALENDAR_API}/calendars/${encodeURIComponent(calendarId)}/events/${encodeURIComponent(
+          eventId
+        )}`,
+        {
+          method: 'DELETE',
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+      if (!res.ok && res.status !== 404 && res.status !== 410) {
+        const body = await res.text().catch(() => '');
+        throw new Error(`Google Calendar 삭제 오류 (${res.status}): ${body.slice(0, 180)}`);
       }
-    );
-    if (!res.ok && res.status !== 404 && res.status !== 410) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`Google Calendar 삭제 오류 (${res.status}): ${body.slice(0, 180)}`);
-    }
-  }
+    })
+  );
 }

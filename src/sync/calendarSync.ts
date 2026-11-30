@@ -326,9 +326,16 @@ export interface CalendarEventResource {
   updated?: string;
   summary?: string;
   description?: string;
+  creator?: { email?: string; self?: boolean };
+  organizer?: { email?: string; self?: boolean };
   start?: { date?: string; dateTime?: string };
   end?: { date?: string; dateTime?: string };
   extendedProperties?: { private?: Record<string, string> };
+}
+
+function isExternalCalendarInvite(ev: CalendarEventResource): boolean {
+  if (ev.creator === undefined && ev.organizer === undefined) return false;
+  return !ev.creator?.self && !ev.organizer?.self;
 }
 
 export interface CalendarInboxTarget {
@@ -570,6 +577,7 @@ export function parseCalendarInboxEvent(
 ): BabyRecord | null {
   if (ev.status === 'cancelled') return null;
   if (ev.extendedProperties?.private?.agisiganKey) return null;
+  if (isExternalCalendarInvite(ev)) return null;
 
   const rawSummary = (ev.summary ?? '').trim();
   const prefixMatch = rawSummary.match(/^\[(기록|입력)\]\s*(.+)$/);
@@ -687,6 +695,7 @@ export function ingestCalendarInboxEvents(
     for (const ev of events) {
       if (ev.status === 'cancelled') continue;
       if (ev.extendedProperties?.private?.agisiganKey) continue;
+      if (isExternalCalendarInvite(ev)) continue;
       const summary = (ev.summary ?? '').trim();
       if (!/^\[(기록|입력)\]/.test(summary)) continue;
 

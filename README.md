@@ -110,13 +110,34 @@ npm run build    # TypeScript 검사 + 프로덕션 PWA 빌드
 ```javascript
 const BRIDGE_SECRET = "여기에_비밀키_입력";
 
+function safeEqual(a, b) {
+  if (typeof a !== "string" || typeof b !== "string") return false;
+  var maxLen = Math.max(a.length, b.length);
+  var diff = a.length ^ b.length;
+  for (var i = 0; i < maxLen; i++) {
+    var ca = i < a.length ? a.charCodeAt(i) : 0;
+    var cb = i < b.length ? b.charCodeAt(i) : 0;
+    diff |= ca ^ cb;
+  }
+  return diff === 0;
+}
+
 function doPost(e) {
   try {
+    const cache = CacheService.getScriptCache();
+    const failCount = parseInt(cache.get("bridge_fail_count") || "0", 10);
+    if (failCount >= 5) {
+      return jsonOut({ ok: false, error: "인증 시도가 너무 많아 15분간 차단되었습니다." });
+    }
+    const expectedSecret =
+      PropertiesService.getScriptProperties().getProperty("BRIDGE_SECRET") || BRIDGE_SECRET;
     const raw = (e && e.postData && e.postData.contents) ? e.postData.contents : "{}";
     const body = JSON.parse(raw);
-    if (!BRIDGE_SECRET || body.secret !== BRIDGE_SECRET) {
+    if (!expectedSecret || !safeEqual(String(body.secret || ""), expectedSecret)) {
+      cache.put("bridge_fail_count", String(failCount + 1), 900);
       return jsonOut({ ok: false, error: "비밀키가 일치하지 않습니다." });
     }
+    cache.remove("bridge_fail_count");
     const token = ScriptApp.getOAuthToken();
     const email = Session.getActiveUser().getEmail() || "";
     return jsonOut({

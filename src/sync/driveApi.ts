@@ -10,6 +10,19 @@ export interface DriveFileMeta {
 
 const DRIVE_API = 'https://www.googleapis.com/drive/v3';
 const UPLOAD_API = 'https://www.googleapis.com/upload/drive/v3';
+const DRIVE_ID_RE = /^[A-Za-z0-9_-]{3,200}$/;
+
+function assertValidDriveId(id: string, label = 'Drive ID'): string {
+  const trimmed = id.trim();
+  if (!DRIVE_ID_RE.test(trimmed)) {
+    throw new Error(`유효하지 않은 ${label} 형식입니다.`);
+  }
+  return trimmed;
+}
+
+function escapeDriveQueryValue(val: string): string {
+  return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+}
 
 async function authFetch(url: string, token: string, init?: RequestInit): Promise<Response> {
   const res = await fetch(url, {
@@ -46,7 +59,8 @@ export async function listFilesInFolder(
   folderId: string,
   extraQuery = ''
 ): Promise<DriveFileMeta[]> {
-  const qParts = [`'${folderId}' in parents`, 'trashed = false'];
+  const safeFolderId = assertValidDriveId(folderId, 'folderId');
+  const qParts = [`'${safeFolderId}' in parents`, 'trashed = false'];
   if (extraQuery) qParts.push(extraQuery);
   const q = encodeURIComponent(qParts.join(' and '));
   const fields = encodeURIComponent('files(id,name,mimeType,modifiedTime,webViewLink)');
@@ -63,8 +77,9 @@ export async function findOrCreateFolder(
   name: string,
   parentId?: string
 ): Promise<DriveFileMeta> {
-  const parentClause = parentId ? `'${parentId}' in parents` : `'root' in parents`;
-  const escaped = name.replace(/'/g, "\\'");
+  const safeParentId = parentId ? assertValidDriveId(parentId, 'parentId') : undefined;
+  const parentClause = safeParentId ? `'${safeParentId}' in parents` : `'root' in parents`;
+  const escaped = escapeDriveQueryValue(name);
   const q = encodeURIComponent(
     `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and ${parentClause} and trashed = false`
   );
@@ -83,7 +98,7 @@ export async function findOrCreateFolder(
     body: JSON.stringify({
       name,
       mimeType: 'application/vnd.google-apps.folder',
-      ...(parentId ? { parents: [parentId] } : {}),
+      ...(safeParentId ? { parents: [safeParentId] } : {}),
     }),
   });
   return (await createRes.json()) as DriveFileMeta;
@@ -93,7 +108,7 @@ export async function findSharedFolderByName(
   token: string,
   name: string
 ): Promise<DriveFileMeta[]> {
-  const escaped = name.replace(/'/g, "\\'");
+  const escaped = escapeDriveQueryValue(name);
   const q = encodeURIComponent(
     `name = '${escaped}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false`
   );
@@ -106,12 +121,20 @@ export async function findSharedFolderByName(
 }
 
 export async function downloadFileText(token: string, fileId: string): Promise<string> {
-  const res = await authFetch(`${DRIVE_API}/files/${fileId}?alt=media&supportsAllDrives=true`, token);
+  const safeId = assertValidDriveId(fileId, 'fileId');
+  const res = await authFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(safeId)}?alt=media&supportsAllDrives=true`,
+    token
+  );
   return res.text();
 }
 
 export async function downloadFileBlob(token: string, fileId: string): Promise<Blob> {
-  const res = await authFetch(`${DRIVE_API}/files/${fileId}?alt=media&supportsAllDrives=true`, token);
+  const safeId = assertValidDriveId(fileId, 'fileId');
+  const res = await authFetch(
+    `${DRIVE_API}/files/${encodeURIComponent(safeId)}?alt=media&supportsAllDrives=true`,
+    token
+  );
   return res.blob();
 }
 
@@ -122,6 +145,7 @@ async function multipartUpload(
   contentMimeType: string,
   existingFileId?: string
 ): Promise<DriveFileMeta> {
+  const safeExistingId = existingFileId ? assertValidDriveId(existingFileId, 'fileId') : undefined;
   const boundary = `agisigan_${Math.random().toString(36).slice(2)}`;
   const metaPart = `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${JSON.stringify(
     metadata
@@ -133,12 +157,14 @@ async function multipartUpload(
       ? new Blob([metaPart, content, closing], { type: `multipart/related; boundary=${boundary}` })
       : new Blob([metaPart, content, closing], { type: `multipart/related; boundary=${boundary}` });
 
-  const url = existingFileId
-    ? `${UPLOAD_API}/files/${existingFileId}?uploadType=multipart&fields=id,name,mimeType,modifiedTime,webViewLink&supportsAllDrives=true`
+  const url = safeExistingId
+    ? `${UPLOAD_API}/files/${encodeURIComponent(
+        safeExistingId
+      )}?uploadType=multipart&fields=id,name,mimeType,modifiedTime,webViewLink&supportsAllDrives=true`
     : `${UPLOAD_API}/files?uploadType=multipart&fields=id,name,mimeType,modifiedTime,webViewLink&supportsAllDrives=true`;
 
   const res = await authFetch(url, token, {
-    method: existingFileId ? 'PATCH' : 'POST',
+    method: safeExistingId ? 'PATCH' : 'POST',
     headers: {
       'Content-Type': `multipart/related; boundary=${boundary}`,
     },
@@ -217,7 +243,8 @@ export async function upsertBinaryFile(
 }
 
 export async function trashDriveFile(token: string, fileId: string): Promise<void> {
-  await authFetch(`${DRIVE_API}/files/${encodeURIComponent(fileId)}?supportsAllDrives=true`, token, {
+  const safeId = assertValidDriveId(fileId, 'fileId');
+  await authFetch(`${DRIVE_API}/files/${encodeURIComponent(safeId)}?supportsAllDrives=true`, token, {
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ trashed: true }),

@@ -846,6 +846,9 @@ describe('Google Apps Script OAuth bridge', () => {
     expect(code).toContain('BRIDGE_SECRET = "secret\\"123"');
     expect(code).toContain('ScriptApp.getOAuthToken()');
     expect(code).toContain('ContentService');
+    expect(code).toContain('CacheService.getScriptCache()');
+    expect(code).toContain('safeEqual(');
+    expect(code).toContain('PropertiesService.getScriptProperties()');
   });
 
   it('fetches token via CORS text/plain POST with redirect follow and verifies scopes', async () => {
@@ -921,5 +924,42 @@ describe('Google Apps Script OAuth bridge', () => {
         'topsecret123'
       )
     ).rejects.toThrow('Google Drive 권한이 없습니다');
+  });
+
+  it('ignores external calendar invites with [기록] title while accepting own events', () => {
+    const profile: BabyProfile = {
+      id: 'default',
+      name: '아기',
+      customSlotLabel: '안약',
+      updatedAt: '2026-11-30T00:00:00Z',
+    };
+    const now = new Date('2026-11-30T16:00:00+09:00');
+    const externalEv: CalendarEventResource = {
+      id: 'ext_invite_1',
+      summary: '[기록] 분유 140ml',
+      creator: { email: 'stranger@example.com', self: false },
+      organizer: { email: 'stranger@example.com', self: false },
+      start: { dateTime: '2026-11-30T15:00:00+09:00' },
+    };
+    const ownEv: CalendarEventResource = {
+      id: 'own_ev_1',
+      summary: '[기록] 물 30ml',
+      creator: { email: 'parent@example.com', self: true },
+      organizer: { email: 'parent@example.com', self: true },
+      start: { dateTime: '2026-11-30T15:10:00+09:00' },
+    };
+
+    expect(parseCalendarInboxEvent(externalEv, profile, 'mom', now)).toBeNull();
+    const res = ingestCalendarInboxEvents(
+      { primaryCalendarId: 'primary', dedicatedEvents: [externalEv, ownEv] },
+      [],
+      profile,
+      'mom',
+      now
+    );
+    expect(res.newRecords).toHaveLength(1);
+    expect(res.newRecords[0].id).toBe('gcal_own_ev_1');
+    expect(res.cleanupTargets).toEqual([{ calendarId: 'primary', eventId: 'own_ev_1' }]);
+    expect(res.skippedEvents).toEqual([]);
   });
 });

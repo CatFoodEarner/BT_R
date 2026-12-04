@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseBabytimeInputs } from '../importers/babytimeParser';
-import type { BabyProfile, BabyRecord, ScheduleItem } from '../types/baby';
+import { advanceSyncedRevs, computePendingMonthRevs, isRevDirty } from '../db/database';
+import type { BabyProfile, BabyRecord, LiveTimer, ScheduleItem } from '../types/baby';
 import { computePredictions } from '../utils/predictions';
 import {
   buildAiQuickSnapshotHtml,
@@ -23,7 +24,13 @@ import {
   fetchAppsScriptAccessToken,
   hasAppsScriptBridge,
 } from './googleAuth';
-import { decodeShareCode, encodeShareCode, mergeRecordsLWW } from './syncEngine';
+import {
+  decodeShareCode,
+  encodeShareCode,
+  findZombieTimerIdsFromRecords,
+  mergeRecordsLWW,
+  selectDeltaRecordsForCaregiver,
+} from './syncEngine';
 import {
   buildTasksPayload,
   ingestTasksInboxFromSnapshot,
@@ -961,5 +968,97 @@ describe('Google Apps Script OAuth bridge', () => {
     expect(res.newRecords[0].id).toBe('gcal_own_ev_1');
     expect(res.cleanupTargets).toEqual([{ calendarId: 'primary', eventId: 'own_ev_1' }]);
     expect(res.skippedEvents).toEqual([]);
+  });
+});
+
+describe('Sync reliability fixes (delta attribution, zombie timers, monotonic dirty revs)', () => {
+  it('includes partner-created records edited or deleted by this caregiver in delta upload', () => {
+    const ownRec = makeRec({ id: 'r_own', createdBy: '엄마' });
+    const partnerEditedByMe = makeRec({
+      id: 'r_partner_edited',
+      createdBy: '아빠',
+      updatedBy: 'cg_mom',
+      deletedAt: '2026-12-04T02:00:00.000Z',
+    });
+    const untouchedPartnerRec = makeRec({ id: 'r_partner_untouched', createdBy: '아빠' });
+
+    const selected = selectDeltaRecordsForCaregiver(
+      [ownRec, partnerEditedByMe, untouchedPartnerRec],
+      'cg_mom',
+      '엄마'
+    );
+    expect(selected.map((r) => r.id)).toEqual(['r_own', 'r_partner_edited']);
+  });
+
+  it('clears stopped partner zombie timers once matching completed record is present', () => {
+    const timers: LiveTimer[] = [
+      {
+        id: 'timer_cg_dad_nap',
+        type: 'nap',
+        startedAt: '2026-12-04T02:00:10.000Z',
+        accumulatedPausedMs: 0,
+        leftMs: 0,
+        rightMs: 0,
+        caregiverId: 'cg_dad',
+        caregiverName: '아빠',
+        updatedAt: '2026-12-04T02:00:10.000Z',
+      },
+      {
+        id: 'timer_cg_dad_breast',
+        type: 'breast',
+        startedAt: '2026-12-04T03:00:00.000Z',
+        accumulatedPausedMs: 0,
+        leftMs: 0,
+        rightMs: 0,
+        caregiverId: 'cg_dad',
+        caregiverName: '아빠',
+        updatedAt: '2026-12-04T03:00:00.000Z',
+      },
+    ];
+
+    const records: BabyRecord[] = [
+      makeRec({
+        id: 'completed_nap',
+        type: 'nap',
+        startTime: '2026-12-04T02:00:00.000Z',
+        endTime: '2026-12-04T02:45:00.000Z',
+        durationMin: 45,
+        amountMl: undefined,
+      }),
+      // Breast record from earlier unrelated time -> must NOT clear active breast timer
+      makeRec({
+        id: 'old_breast',
+        type: 'breast',
+        startTime: '2026-12-04T00:10:00.000Z',
+        durationMin: 15,
+        amountMl: undefined,
+      }),
+    ];
+
+    expect(findZombieTimerIdsFromRecords(timers, records)).toEqual(['timer_cg_dad_nap']);
+  });
+
+  it('preserves dirty state when local mutations bump revision mid-sync', () => {
+    // Pass 1 starts with dirty rev 1 for 202612
+    const pendingAtStart = computePendingMonthRevs({ '202612': 1 }, {}, []);
+    expect(pendingAtStart).toEqual({ '202612': 1 });
+
+    // User adds/deletes another record mid-upload -> dirtyMonthRevs['202612'] becomes 2
+    // Pass 1 finishes and acks rev 1
+    const syncedAfterPass1 = advanceSyncedRevs({}, pendingAtStart);
+    expect(syncedAfterPass1).toEqual({ '202612': 1 });
+
+    // Pending check still sees rev 2 > synced 1!
+    const remainingPending = computePendingMonthRevs({ '202612': 2 }, syncedAfterPass1, []);
+    expect(remainingPending).toEqual({ '202612': 2 });
+
+    // Once rev 2 finishes uploading, month is clean
+    const syncedAfterPass2 = advanceSyncedRevs(syncedAfterPass1, remainingPending);
+    expect(computePendingMonthRevs({ '202612': 2 }, syncedAfterPass2, [])).toEqual({});
+
+    // Scalar dirty rev check (timer/profile/schedules)
+    expect(isRevDirty(2, 1)).toBe(true);
+    expect(isRevDirty(2, 2)).toBe(false);
+    expect(isRevDirty(0, 0, true)).toBe(true);
   });
 });

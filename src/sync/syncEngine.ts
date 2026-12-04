@@ -1,9 +1,14 @@
 import {
-  clearDirtyMonths,
+  bumpDirtyFlag,
   db,
   getDefaultProfile,
+  getDirtyFlagState,
   getMeta,
+  getPendingDirtyMonthRevs,
   getSyncConfig,
+  hasPendingLocalDirty,
+  markDirtyFlagSynced,
+  markMonthRevsSynced,
   markMonthsDirty,
   monthKeyFromIso,
   saveSyncConfig,
@@ -189,7 +194,67 @@ export async function connectAndEnsureFolder(
   return { token, config: nextCfg };
 }
 
+export function selectDeltaRecordsForCaregiver(
+  monthRecs: BabyRecord[],
+  caregiverId: string,
+  caregiverName: string
+): BabyRecord[] {
+  return monthRecs.filter(
+    (r) =>
+      r.createdBy === caregiverId ||
+      r.createdBy === caregiverName ||
+      r.createdBy === 'babytime_import' ||
+      r.updatedBy === caregiverId
+  );
+}
+
+export function findZombieTimerIdsFromRecords(
+  timers: LiveTimer[],
+  records: BabyRecord[]
+): string[] {
+  if (timers.length === 0 || records.length === 0) return [];
+  const completedByType = new Map<LiveTimer['type'], number[]>();
+  for (const r of records) {
+    if (r.deletedAt) continue;
+    if (
+      r.type !== 'breast' &&
+      r.type !== 'nap' &&
+      r.type !== 'night_sleep' &&
+      r.type !== 'pumping' &&
+      r.type !== 'tummy_time'
+    ) {
+      continue;
+    }
+    if (r.endTime === undefined && r.durationMin === undefined) continue;
+    const ms = new Date(r.startTime).getTime();
+    if (Number.isNaN(ms)) continue;
+    const arr = completedByType.get(r.type) ?? [];
+    arr.push(ms);
+    completedByType.set(r.type, arr);
+  }
+
+  const zombieIds: string[] = [];
+  for (const t of timers) {
+    const tMs = new Date(t.startedAt).getTime();
+    if (Number.isNaN(tMs)) continue;
+    const candidates = completedByType.get(t.type);
+    if (!candidates) continue;
+    if (candidates.some((rMs) => Math.abs(rMs - tMs) <= 2 * 60_000)) {
+      zombieIds.push(t.id);
+    }
+  }
+  return zombieIds;
+}
+
+export interface SyncOptions {
+  interactive?: boolean;
+  forceAiDoc?: boolean;
+  forceConsent?: boolean;
+}
+
 let inFlightSync: Promise<SyncProgressResult> | null = null;
+let hasPendingFollowUp = false;
+let pendingFollowUpOpts: SyncOptions | null = null;
 
 async function trashDuplicateRootFiles(
   token: string,
@@ -261,16 +326,42 @@ export async function cleanupDuplicateResources(): Promise<{
   return { trashedDocs, deletedCalendars };
 }
 
-export async function syncWithDrive(opts?: {
-  interactive?: boolean;
-  forceAiDoc?: boolean;
-  forceConsent?: boolean;
-}): Promise<SyncProgressResult> {
+export async function syncWithDrive(opts?: SyncOptions): Promise<SyncProgressResult> {
   if (inFlightSync) {
+    hasPendingFollowUp = true;
+    pendingFollowUpOpts = {
+      interactive: Boolean(pendingFollowUpOpts?.interactive || opts?.interactive),
+      forceAiDoc: Boolean(pendingFollowUpOpts?.forceAiDoc || opts?.forceAiDoc),
+      forceConsent: Boolean(pendingFollowUpOpts?.forceConsent || opts?.forceConsent),
+    };
     return inFlightSync;
   }
-  inFlightSync = runSyncWithDriveInternal(opts).finally(() => {
+
+  const runLoop = async (): Promise<SyncProgressResult> => {
+    let currentOpts = opts;
+    let lastResult!: SyncProgressResult;
+    for (let pass = 0; pass < 3; pass += 1) {
+      hasPendingFollowUp = false;
+      pendingFollowUpOpts = null;
+      lastResult = await runSyncWithDriveInternal(currentOpts);
+
+      const dirtyAfterPass = await hasPendingLocalDirty().catch(() => false);
+      if (!hasPendingFollowUp && !dirtyAfterPass) {
+        break;
+      }
+      currentOpts = pendingFollowUpOpts ?? {
+        interactive: false,
+        forceAiDoc: false,
+        forceConsent: false,
+      };
+    }
+    return lastResult;
+  };
+
+  inFlightSync = runLoop().finally(() => {
     inFlightSync = null;
+    hasPendingFollowUp = false;
+    pendingFollowUpOpts = null;
   });
   return inFlightSync;
 }
@@ -352,7 +443,6 @@ async function runSyncWithDriveInternal(opts?: {
     prefetchedCal,
     prefetchedTasks,
     lastRemoteTimes,
-    localAll,
     initialProfile,
   ] = await Promise.all([
     resolveAndListSubfolder(config.syncFolderId, 'sync'),
@@ -360,7 +450,6 @@ async function runSyncWithDriveInternal(opts?: {
     calFetchPromise,
     tasksFetchPromise,
     getMeta<Record<string, string>>('remoteFileModifiedTimes', {}),
-    db.records.toArray(),
     getDefaultProfile(),
   ]);
 
@@ -370,15 +459,28 @@ async function runSyncWithDriveInternal(opts?: {
   const photoFiles = photosDirRes.files;
   let profile = initialProfile;
 
+  // Deduplicate syncFiles by name, keeping the newest modifiedTime copy
   const fileMap = new Map<string, DriveFileMeta>();
-  for (const f of syncFiles) fileMap.set(f.name, f);
+  const duplicateSyncFilesByName = new Map<string, DriveFileMeta[]>();
+  for (const f of syncFiles) {
+    const prev = fileMap.get(f.name);
+    if (!prev) {
+      fileMap.set(f.name, f);
+    } else {
+      const list = duplicateSyncFilesByName.get(f.name) ?? [prev];
+      list.push(f);
+      list.sort((a, b) => (b.modifiedTime ?? '').localeCompare(a.modifiedTime ?? ''));
+      fileMap.set(f.name, list[0]);
+      duplicateSyncFilesByName.set(f.name, list);
+    }
+  }
 
   // 1. Parallel pull of changed remote records (archives + all caregivers' deltas)
   const nextRemoteTimes: Record<string, string> = { ...lastRemoteTimes };
   const incomingRecords: BabyRecord[] = [];
   const ourDeltaPrefix = `delta_${config.caregiverId}_`;
 
-  const recordFilesToDownload = syncFiles.filter((f) => {
+  const recordFilesToDownload = Array.from(fileMap.values()).filter((f) => {
     const isArchive = f.name.startsWith('archive_') && f.name.endsWith('.json');
     const isDelta = f.name.startsWith('delta_') && f.name.endsWith('.json');
     if (!isArchive && !isDelta) return false;
@@ -402,9 +504,22 @@ async function runSyncWithDriveInternal(opts?: {
     );
   }
 
-  let mergedAll = mergeRecordsLWW(localAll, incomingRecords);
+  // Re-read fresh local records right after network downloads so mid-sync local writes are never overwritten!
+  let mergedAll = await db.records.toArray();
   if (incomingRecords.length > 0) {
-    await db.records.bulkPut(mergedAll);
+    const freshById = new Map(mergedAll.map((r) => [r.id, r]));
+    mergedAll = mergeRecordsLWW(mergedAll, incomingRecords);
+    const changedFromRemote = mergedAll.filter((r) => {
+      const prev = freshById.get(r.id);
+      return (
+        !prev ||
+        r.updatedAt > prev.updatedAt ||
+        (r.updatedAt === prev.updatedAt && Boolean(r.deletedAt) && !prev.deletedAt)
+      );
+    });
+    if (changedFromRemote.length > 0) {
+      await db.records.bulkPut(changedFromRemote);
+    }
   }
 
   // 1.5. Ingest Gemini inbox records from Calendar & Tasks snapshots before pushing to Drive
@@ -452,27 +567,36 @@ async function runSyncWithDriveInternal(opts?: {
     }
   }
 
-  // Wave 2: Parallel push of dirty months, profile, schedules, live timers, and photos
+  // Wave 2: Capture fresh local snapshots + monotonic dirty revisions immediately before uploading
   const [
-    dirtyMonths,
-    dirtyProfile,
+    freshWave2Records,
+    pendingDirtyMonthRevs,
+    profileDirtyState,
     localScheds,
-    dirtySchedules,
+    schedulesDirtyState,
     allLocalTimers,
-    dirtyTimer,
+    timerDirtyState,
     localPhotos,
+    freshProfile,
   ] = await Promise.all([
-    getMeta<string[]>('dirtyMonths', []),
-    getMeta<boolean>('dirtyProfile', false),
+    db.records.toArray(),
+    getPendingDirtyMonthRevs(),
+    getDirtyFlagState('profile'),
     db.schedules.toArray(),
-    getMeta<boolean>('dirtySchedules', false),
+    getDirtyFlagState('schedules'),
     db.liveTimers.toArray(),
-    getMeta<boolean>('dirtyTimer', false),
+    getDirtyFlagState('timer'),
     db.photos.toArray(),
+    getDefaultProfile(),
   ]);
 
+  mergedAll = mergeRecordsLWW(freshWave2Records, mergedAll);
+  profile = freshProfile;
+
+  const dirtyMonths = Object.keys(pendingDirtyMonthRevs);
   const curMonth = currentMonthKey();
   const pushedMonths: string[] = [];
+  const pushedRevs: Record<string, number> = {};
   let mergedScheds = localScheds;
 
   const dirtyMonthsTrack = async () => {
@@ -489,12 +613,11 @@ async function runSyncWithDriveInternal(opts?: {
       dirtyMonths.map(async (mk) => {
         const monthRecs = byMonth.get(mk) ?? [];
         if (mk === curMonth) {
-          // Only write our own caregiver delta file so spouse files are never overwritten
-          const myRecs = monthRecs.filter(
-            (r) =>
-              r.createdBy === config.caregiverId ||
-              r.createdBy === config.caregiverName ||
-              r.createdBy === 'babytime_import'
+          // Only write our own caregiver delta file (plus edits/deletes made by us on partner records)
+          const myRecs = selectDeltaRecordsForCaregiver(
+            monthRecs,
+            config.caregiverId,
+            config.caregiverName
           );
           const fileName = `${ourDeltaPrefix}${mk}.json`;
           const upserted = await upsertJsonFile(
@@ -518,9 +641,10 @@ async function runSyncWithDriveInternal(opts?: {
           if (upserted.modifiedTime) nextRemoteTimes[fileName] = upserted.modifiedTime;
         }
         pushedMonths.push(mk);
+        pushedRevs[mk] = pendingDirtyMonthRevs[mk];
       })
     );
-    await clearDirtyMonths(pushedMonths);
+    await markMonthRevsSynced(pushedRevs);
   };
 
   const profileTrack = async () => {
@@ -528,9 +652,12 @@ async function runSyncWithDriveInternal(opts?: {
     if (remoteProfileFile && remoteProfileFile.modifiedTime !== lastRemoteTimes['profile.json']) {
       try {
         const rp = JSON.parse(await downloadFileText(token, remoteProfileFile.id)) as BabyProfile;
-        if (rp.updatedAt > profile.updatedAt) {
+        const latestLocalProfile = await getDefaultProfile();
+        if (rp.updatedAt > latestLocalProfile.updatedAt) {
           profile = { ...rp, id: 'default' };
           await db.profiles.put(profile);
+        } else {
+          profile = latestLocalProfile;
         }
         if (remoteProfileFile.modifiedTime) {
           nextRemoteTimes['profile.json'] = remoteProfileFile.modifiedTime;
@@ -539,7 +666,7 @@ async function runSyncWithDriveInternal(opts?: {
         // ignore
       }
     }
-    if (dirtyProfile || !remoteProfileFile) {
+    if (profileDirtyState.isDirty || !remoteProfileFile) {
       const up = await upsertJsonFile(
         token,
         syncFolderId,
@@ -548,7 +675,7 @@ async function runSyncWithDriveInternal(opts?: {
         remoteProfileFile?.id
       );
       if (up.modifiedTime) nextRemoteTimes['profile.json'] = up.modifiedTime;
-      await setMeta('dirtyProfile', false);
+      await markDirtyFlagSynced('profile', profileDirtyState.rev);
     }
   };
 
@@ -557,7 +684,8 @@ async function runSyncWithDriveInternal(opts?: {
     if (remoteSchedFile && remoteSchedFile.modifiedTime !== lastRemoteTimes['schedules.json']) {
       try {
         const rs = JSON.parse(await downloadFileText(token, remoteSchedFile.id)) as ScheduleItem[];
-        mergedScheds = mergeSchedulesLWW(localScheds, rs);
+        const latestLocalScheds = await db.schedules.toArray();
+        mergedScheds = mergeSchedulesLWW(latestLocalScheds, rs);
         await db.schedules.bulkPut(mergedScheds);
         if (remoteSchedFile.modifiedTime) {
           nextRemoteTimes['schedules.json'] = remoteSchedFile.modifiedTime;
@@ -566,7 +694,7 @@ async function runSyncWithDriveInternal(opts?: {
         // ignore
       }
     }
-    if (dirtySchedules || !remoteSchedFile) {
+    if (schedulesDirtyState.isDirty || !remoteSchedFile) {
       const up = await upsertJsonFile(
         token,
         syncFolderId,
@@ -575,41 +703,65 @@ async function runSyncWithDriveInternal(opts?: {
         remoteSchedFile?.id
       );
       if (up.modifiedTime) nextRemoteTimes['schedules.json'] = up.modifiedTime;
-      await setMeta('dirtySchedules', false);
+      await markDirtyFlagSynced('schedules', schedulesDirtyState.rev);
     }
   };
 
   const liveTimersTrack = async () => {
     const myTimerName = `live_timer_${config.caregiverId}.json`;
-    const myTimers = allLocalTimers.filter((t) => t.caregiverId === config.caregiverId);
-
-    const pushTimerOp = dirtyTimer
-      ? upsertJsonFile(
-          token,
-          syncFolderId,
-          myTimerName,
-          myTimers,
-          fileMap.get(myTimerName)?.id
-        ).then(async (up) => {
-          if (up.modifiedTime) nextRemoteTimes[myTimerName] = up.modifiedTime;
-          await setMeta('dirtyTimer', false);
-        })
-      : Promise.resolve();
-
-    const partnerFiles = syncFiles.filter(
-      (f) =>
-        f.name.startsWith('live_timer_') &&
-        f.name !== myTimerName &&
-        f.name.endsWith('.json') &&
-        !(f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime)
+    const zombieIdsInMine = new Set(findZombieTimerIdsFromRecords(allLocalTimers, mergedAll));
+    const myTimers = allLocalTimers.filter(
+      (t) => t.caregiverId === config.caregiverId && !zombieIdsInMine.has(t.id)
     );
+
+    // Trash any accidental duplicate live_timer files for this caregiver on Drive
+    const myDupes = duplicateSyncFilesByName.get(myTimerName);
+    if (myDupes && myDupes.length > 1) {
+      const keepId = fileMap.get(myTimerName)?.id;
+      await Promise.all(
+        myDupes
+          .filter((d) => d.id !== keepId)
+          .map((d) => trashDriveFile(token, d.id).catch(() => {}))
+      );
+    }
+
+    const pushTimerOp =
+      timerDirtyState.isDirty ||
+      (myTimers.length === 0 && !fileMap.has(myTimerName)) ||
+      zombieIdsInMine.size > 0
+        ? upsertJsonFile(
+            token,
+            syncFolderId,
+            myTimerName,
+            myTimers,
+            fileMap.get(myTimerName)?.id
+          ).then(async (up) => {
+            if (up.modifiedTime) nextRemoteTimes[myTimerName] = up.modifiedTime;
+            await markDirtyFlagSynced('timer', timerDirtyState.rev);
+          })
+        : Promise.resolve();
+
+    const partnerFiles = Array.from(fileMap.values()).filter((f) => {
+      if (!f.name.startsWith('live_timer_') || f.name === myTimerName || !f.name.endsWith('.json')) {
+        return false;
+      }
+      const cgId = f.name.replace('live_timer_', '').replace('.json', '');
+      const hasActiveLocalForPartner = allLocalTimers.some((t) => t.caregiverId === cgId);
+      // Always re-verify when we currently display a timer from that partner so stopping never lingers!
+      return (
+        hasActiveLocalForPartner || !(f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime)
+      );
+    });
 
     const pullTimersOp = Promise.all(
       partnerFiles.map(async (f) => {
         try {
-          const partnerTimers = JSON.parse(await downloadFileText(token, f.id)) as LiveTimer[];
+          const partnerTimersRaw = JSON.parse(await downloadFileText(token, f.id)) as LiveTimer[];
+          const zombieIds = new Set(findZombieTimerIdsFromRecords(partnerTimersRaw, mergedAll));
+          const partnerTimers = partnerTimersRaw.filter((t) => !zombieIds.has(t.id));
           const cgId = f.name.replace('live_timer_', '').replace('.json', '');
-          const existingPartner = allLocalTimers.filter((t) => t.caregiverId === cgId);
+          const currentLocal = await db.liveTimers.toArray();
+          const existingPartner = currentLocal.filter((t) => t.caregiverId === cgId);
           for (const old of existingPartner) {
             if (!partnerTimers.some((p) => p.id === old.id)) {
               await db.liveTimers.delete(old.id);
@@ -624,6 +776,22 @@ async function runSyncWithDriveInternal(opts?: {
     );
 
     await Promise.all([pushTimerOp, pullTimersOp]);
+
+    // Final safety sweep: clear any zombie local timer whose completed record already exists in mergedAll
+    const remainingTimers = await db.liveTimers.toArray();
+    const zombieLocalIds = findZombieTimerIdsFromRecords(remainingTimers, mergedAll);
+    if (zombieLocalIds.length > 0) {
+      await Promise.all(zombieLocalIds.map((id) => db.liveTimers.delete(id)));
+      if (
+        zombieLocalIds.some(
+          (id) =>
+            !zombieIdsInMine.has(id) &&
+            remainingTimers.find((t) => t.id === id)?.caregiverId === config.caregiverId
+        )
+      ) {
+        await bumpDirtyFlag('timer');
+      }
+    }
   };
 
   const photosTrack = async () => {
@@ -685,7 +853,7 @@ async function runSyncWithDriveInternal(opts?: {
     incomingRecords.length > 0 ||
     ingestedFromTasks > 0 ||
     ingestedFromCalendar > 0 ||
-    dirtySchedules ||
+    schedulesDirtyState.isDirty ||
     !aiDocId ||
     !aiQuickDocId ||
     !aiSheetId;

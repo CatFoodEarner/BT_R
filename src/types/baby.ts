@@ -64,6 +64,7 @@ export interface BabyRecord {
   updatedAt: string;
   deletedAt?: string;
   createdBy: string;
+  updatedBy?: string;
   importHash?: string;
 }
 

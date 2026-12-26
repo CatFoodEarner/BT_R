@@ -4,6 +4,7 @@ import { calculateAgeMonths, estimatePercentile } from '../data/growthStandards'
 import {
   type BabyProfile,
   type BabyRecord,
+  type LiveTimer,
   RECORD_META,
   type ScheduleItem,
   stoolColorLabel,
@@ -21,6 +22,7 @@ import {
   formatElapsedKorean,
   getLatestByCategory,
 } from '../utils/stats';
+import { isSleepEndText, isSleepStartText, resolveSleepInboxRecord } from './sleepInbox';
 import { parseTaskInboxItem, recordContentKey } from './tasksSync';
 
 export interface PlannedCalendarEvent {
@@ -351,6 +353,8 @@ export interface CalendarInboxSnapshot {
 
 export interface CalendarInboxIngestResult {
   newRecords: BabyRecord[];
+  updatedRecords: BabyRecord[];
+  clearedTimerIds: string[];
   cleanupTargets: CalendarInboxTarget[];
   skippedEvents: string[];
 }
@@ -640,11 +644,11 @@ export function parseCalendarInboxEvent(
     if (!Number.isNaN(startMs) && !Number.isNaN(endMs) && endMs > startMs) {
       const diffMin = Math.round((endMs - startMs) / 60000);
       const rawCombined = `${rawSummary} ${ev.description ?? ''}`.trim();
-      const isStartOnly =
-        /(?:시작|진행중|잠듬)\s*$/.test(rawSummary) || /시작만/.test(rawCombined);
+      const isStartOnly = isSleepStartText(rawSummary) || /시작만/.test(rawCombined);
+      const isEndOnly = !parsed.endTime && isSleepEndText(rawCombined) && !isStartOnly;
 
       if (SLEEP_EVENT_TYPES.has(parsed.type)) {
-        if (!parsed.endTime && !isStartOnly && diffMin >= 5) {
+        if (!parsed.endTime && !isStartOnly && !isEndOnly && diffMin >= 5) {
           const endWall = extractCalendarLocalWallClock(ev.end.dateTime);
           if (endWall) {
             parsed.endTime = endWall.isoMinute;
@@ -673,25 +677,40 @@ export function ingestCalendarInboxEvents(
   existingRecords: BabyRecord[],
   profile: BabyProfile,
   caregiverAuthor: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  caregiverId?: string,
+  activeTimers?: LiveTimer[]
 ): CalendarInboxIngestResult {
   // Gate 1: include tombstones (deletedAt) so deleted gcal records never resurrect
   const existingIdSet = new Set<string>();
   const existingHashSet = new Set<string>();
   // Gate 2: active content signatures to deduplicate across primary & dedicated calendars
   const activeContentKeys = new Set<string>();
+  const workingRecordsMap = new Map<string, BabyRecord>();
 
   for (const r of existingRecords) {
     existingIdSet.add(r.id);
     if (r.importHash) existingHashSet.add(r.importHash);
     if (!r.deletedAt) activeContentKeys.add(recordContentKey(r));
+    workingRecordsMap.set(r.id, r);
   }
 
-  const newRecords: BabyRecord[] = [];
   const cleanupTargets: CalendarInboxTarget[] = [];
   const skippedEvents: string[] = [];
 
-  const scanBucket = (calendarId: string, events: CalendarEventResource[]) => {
+  interface ParsedCalendarCandidate {
+    order: number;
+    calendarId: string;
+    ev: CalendarEventResource;
+    parsed: BabyRecord;
+    sortKey: string;
+    sortMs: number;
+  }
+
+  const parsedCandidates: ParsedCalendarCandidate[] = [];
+  let nextOrder = 0;
+
+  const collectBucket = (calendarId: string, events: CalendarEventResource[]) => {
     for (const ev of events) {
       if (ev.status === 'cancelled') continue;
       if (ev.extendedProperties?.private?.agisiganKey) continue;
@@ -712,30 +731,120 @@ export function ingestCalendarInboxEvents(
         continue;
       }
 
-      const contentKey = recordContentKey(parsed);
-      if (activeContentKeys.has(contentKey)) {
-        cleanupTargets.push({ calendarId, eventId: ev.id });
-        continue;
-      }
-
-      existingIdSet.add(parsed.id);
-      if (parsed.importHash) existingHashSet.add(parsed.importHash);
-      activeContentKeys.add(contentKey);
-      newRecords.push(parsed);
-      cleanupTargets.push({ calendarId, eventId: ev.id });
+      const sortKey = ev.start?.dateTime || ev.start?.date || ev.updated || '';
+      const sortMs = Date.parse(sortKey);
+      parsedCandidates.push({
+        order: nextOrder++,
+        calendarId,
+        ev,
+        parsed,
+        sortKey,
+        sortMs,
+      });
     }
   };
 
-  scanBucket(snapshot.primaryCalendarId, snapshot.dedicatedEvents);
+  collectBucket(snapshot.primaryCalendarId, snapshot.dedicatedEvents);
   if (
     snapshot.primaryCalendarId !== 'primary' &&
     snapshot.primaryEvents &&
     snapshot.primaryEvents.length > 0
   ) {
-    scanBucket('primary', snapshot.primaryEvents);
+    collectBucket('primary', snapshot.primaryEvents);
   }
 
-  return { newRecords, cleanupTargets, skippedEvents };
+  parsedCandidates.sort((a, b) => {
+    if (!Number.isNaN(a.sortMs) && !Number.isNaN(b.sortMs) && a.sortMs !== b.sortMs) {
+      return a.sortMs - b.sortMs;
+    }
+    const cmp = a.sortKey.localeCompare(b.sortKey);
+    if (cmp !== 0) return cmp;
+    return a.order - b.order;
+  });
+
+  const newRecords: BabyRecord[] = [];
+  const updatedRecords: BabyRecord[] = [];
+  const newIndexById = new Map<string, number>();
+  const updatedIndexById = new Map<string, number>();
+  const clearedTimerIds: string[] = [];
+  let timersPool = [...(activeTimers ?? [])];
+
+  for (const item of parsedCandidates) {
+    const { calendarId, ev, parsed } = item;
+    if (
+      existingIdSet.has(parsed.id) ||
+      (parsed.importHash && existingHashSet.has(parsed.importHash))
+    ) {
+      cleanupTargets.push({ calendarId, eventId: ev.id });
+      continue;
+    }
+
+    const rawText = `${ev.summary ?? ''} ${ev.description ?? ''}`.trim();
+    const outcome = resolveSleepInboxRecord({
+      parsed,
+      rawText,
+      hasExplicitEnd: Boolean(parsed.endTime),
+      existingRecords: Array.from(workingRecordsMap.values()),
+      activeTimers: timersPool,
+      caregiverId,
+    });
+
+    if (outcome.kind === 'noop_duplicate') {
+      existingIdSet.add(parsed.id);
+      if (parsed.importHash) existingHashSet.add(parsed.importHash);
+      cleanupTargets.push({ calendarId, eventId: ev.id });
+      continue;
+    }
+
+    if (outcome.kind === 'update') {
+      const updated = outcome.record;
+      workingRecordsMap.set(updated.id, updated);
+      activeContentKeys.add(recordContentKey(updated));
+      if (newIndexById.has(updated.id)) {
+        newRecords[newIndexById.get(updated.id)!] = updated;
+      } else if (updatedIndexById.has(updated.id)) {
+        updatedRecords[updatedIndexById.get(updated.id)!] = updated;
+      } else {
+        updatedIndexById.set(updated.id, updatedRecords.length);
+        updatedRecords.push(updated);
+      }
+      existingIdSet.add(parsed.id);
+      if (parsed.importHash) existingHashSet.add(parsed.importHash);
+      cleanupTargets.push({ calendarId, eventId: ev.id });
+      continue;
+    }
+
+    if (outcome.kind === 'insert_and_clear_timer') {
+      const rec = outcome.record;
+      workingRecordsMap.set(rec.id, rec);
+      activeContentKeys.add(recordContentKey(rec));
+      existingIdSet.add(rec.id);
+      if (rec.importHash) existingHashSet.add(rec.importHash);
+      newIndexById.set(rec.id, newRecords.length);
+      newRecords.push(rec);
+      timersPool = timersPool.filter((t) => t.id !== outcome.clearedTimerId);
+      clearedTimerIds.push(outcome.clearedTimerId);
+      cleanupTargets.push({ calendarId, eventId: ev.id });
+      continue;
+    }
+
+    const rec = outcome.record;
+    const contentKey = recordContentKey(rec);
+    if (activeContentKeys.has(contentKey)) {
+      cleanupTargets.push({ calendarId, eventId: ev.id });
+      continue;
+    }
+
+    existingIdSet.add(rec.id);
+    if (rec.importHash) existingHashSet.add(rec.importHash);
+    activeContentKeys.add(contentKey);
+    workingRecordsMap.set(rec.id, rec);
+    newIndexById.set(rec.id, newRecords.length);
+    newRecords.push(rec);
+    cleanupTargets.push({ calendarId, eventId: ev.id });
+  }
+
+  return { newRecords, updatedRecords, clearedTimerIds, cleanupTargets, skippedEvents };
 }
 
 export async function fetchCalendarInboxSnapshot(

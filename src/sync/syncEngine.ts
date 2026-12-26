@@ -444,6 +444,7 @@ async function runSyncWithDriveInternal(opts?: {
     prefetchedTasks,
     lastRemoteTimes,
     initialProfile,
+    wave1LocalTimers,
   ] = await Promise.all([
     resolveAndListSubfolder(config.syncFolderId, 'sync'),
     resolveAndListSubfolder(config.photosFolderId, 'photos'),
@@ -451,6 +452,7 @@ async function runSyncWithDriveInternal(opts?: {
     tasksFetchPromise,
     getMeta<Record<string, string>>('remoteFileModifiedTimes', {}),
     getDefaultProfile(),
+    db.liveTimers.toArray(),
   ]);
 
   const syncFolderId = syncDirRes.folderId;
@@ -487,9 +489,15 @@ async function runSyncWithDriveInternal(opts?: {
     return !(f.modifiedTime && lastRemoteTimes[f.name] === f.modifiedTime);
   });
 
-  if (recordFilesToDownload.length > 0) {
-    await Promise.all(
-      recordFilesToDownload.map(async (f) => {
+  const myTimerFileName = `live_timer_${config.caregiverId}.json`;
+  const partnerTimerFilesToDownload = Array.from(fileMap.values()).filter(
+    (f) => f.name.startsWith('live_timer_') && f.name !== myTimerFileName && f.name.endsWith('.json')
+  );
+  const incomingPartnerTimers: LiveTimer[] = [];
+
+  if (recordFilesToDownload.length > 0 || partnerTimerFilesToDownload.length > 0) {
+    await Promise.all([
+      ...recordFilesToDownload.map(async (f) => {
         try {
           const text = await downloadFileText(token, f.id);
           const parsed = JSON.parse(text) as BabyRecord[];
@@ -500,9 +508,32 @@ async function runSyncWithDriveInternal(opts?: {
         } catch {
           // Ignore malformed individual remote file so rest of sync proceeds
         }
-      })
-    );
+      }),
+      ...partnerTimerFilesToDownload.map(async (f) => {
+        try {
+          const text = await downloadFileText(token, f.id);
+          const parsed = JSON.parse(text) as LiveTimer[];
+          if (Array.isArray(parsed)) {
+            incomingPartnerTimers.push(...parsed);
+          }
+        } catch {
+          // Ignore malformed partner live timer file so rest of sync proceeds
+        }
+      }),
+    ]);
   }
+
+  const candidateTimerMap = new Map<string, LiveTimer>();
+  for (const t of wave1LocalTimers) {
+    candidateTimerMap.set(t.id, t);
+  }
+  for (const t of incomingPartnerTimers) {
+    const prev = candidateTimerMap.get(t.id);
+    if (!prev || t.updatedAt > prev.updatedAt) {
+      candidateTimerMap.set(t.id, t);
+    }
+  }
+  let candidateTimers = Array.from(candidateTimerMap.values());
 
   // Re-read fresh local records right after network downloads so mid-sync local writes are never overwritten!
   let mergedAll = await db.records.toArray();
@@ -523,6 +554,20 @@ async function runSyncWithDriveInternal(opts?: {
   }
 
   // 1.5. Ingest Gemini inbox records from Calendar & Tasks snapshots before pushing to Drive
+  const clearMatchedTimers = async (timerIds: string[]) => {
+    if (timerIds.length === 0) return;
+    const uniqueIds = Array.from(new Set(timerIds));
+    const clearedOwn = uniqueIds.some(
+      (id) => candidateTimers.find((t) => t.id === id)?.caregiverId === config.caregiverId
+    );
+    await Promise.all(uniqueIds.map((id) => db.liveTimers.delete(id)));
+    const idSet = new Set(uniqueIds);
+    candidateTimers = candidateTimers.filter((t) => !idSet.has(t.id));
+    if (clearedOwn) {
+      await bumpDirtyFlag('timer');
+    }
+  };
+
   let calendarCleanupTargets: CalendarInboxTarget[] = [];
   let ingestedFromCalendar = 0;
   if (prefetchedCal) {
@@ -533,16 +578,23 @@ async function runSyncWithDriveInternal(opts?: {
       prefetchedCal,
       mergedAll,
       profile,
-      config.caregiverName || config.caregiverId
+      config.caregiverName || config.caregiverId,
+      new Date(),
+      config.caregiverId,
+      candidateTimers
     );
     calendarCleanupTargets = calIngest.cleanupTargets;
-    if (calIngest.newRecords.length > 0) {
-      mergedAll = mergeRecordsLWW(mergedAll, calIngest.newRecords);
-      await db.records.bulkPut(calIngest.newRecords);
+    const calToPersist = [...calIngest.newRecords, ...calIngest.updatedRecords];
+    if (calToPersist.length > 0) {
+      mergedAll = mergeRecordsLWW(mergedAll, calToPersist);
+      await db.records.bulkPut(calToPersist);
       await markMonthsDirty(
-        Array.from(new Set(calIngest.newRecords.map((r) => monthKeyFromIso(r.startTime))))
+        Array.from(new Set(calToPersist.map((r) => monthKeyFromIso(r.startTime))))
       );
-      ingestedFromCalendar = calIngest.newRecords.length;
+      ingestedFromCalendar = calToPersist.length;
+    }
+    if (calIngest.clearedTimerIds.length > 0) {
+      await clearMatchedTimers(calIngest.clearedTimerIds);
     }
   }
 
@@ -554,16 +606,23 @@ async function runSyncWithDriveInternal(opts?: {
       prefetchedTasks,
       mergedAll,
       profile,
-      config.caregiverName || config.caregiverId
+      config.caregiverName || config.caregiverId,
+      new Date(),
+      config.caregiverId,
+      candidateTimers
     );
     tasksCleanupTargets = ingestRes.cleanupTargets;
-    if (ingestRes.newRecords.length > 0) {
-      mergedAll = mergeRecordsLWW(mergedAll, ingestRes.newRecords);
-      await db.records.bulkPut(ingestRes.newRecords);
+    const tasksToPersist = [...ingestRes.newRecords, ...ingestRes.updatedRecords];
+    if (tasksToPersist.length > 0) {
+      mergedAll = mergeRecordsLWW(mergedAll, tasksToPersist);
+      await db.records.bulkPut(tasksToPersist);
       await markMonthsDirty(
-        Array.from(new Set(ingestRes.newRecords.map((r) => monthKeyFromIso(r.startTime))))
+        Array.from(new Set(tasksToPersist.map((r) => monthKeyFromIso(r.startTime))))
       );
-      ingestedFromTasks = ingestRes.newRecords.length;
+      ingestedFromTasks = tasksToPersist.length;
+    }
+    if (ingestRes.clearedTimerIds.length > 0) {
+      await clearMatchedTimers(ingestRes.clearedTimerIds);
     }
   }
 

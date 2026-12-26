@@ -512,8 +512,8 @@ describe('Google Tasks [기록] inbox parser & deduplication', () => {
     ]);
     expect(res.cleanupTargets).toEqual([
       { listId: 'list_agisigan', taskId: 'list_dup' },
-      { listId: '@default', taskId: 'def_only' },
       { listId: '@default', taskId: 'def_dup' },
+      { listId: '@default', taskId: 'def_only' },
     ]);
   });
 });
@@ -1060,5 +1060,323 @@ describe('Sync reliability fixes (delta attribution, zombie timers, monotonic di
     expect(isRevDirty(2, 1)).toBe(true);
     expect(isRevDirty(2, 2)).toBe(false);
     expect(isRevDirty(0, 0, true)).toBe(true);
+  });
+});
+
+describe('Sleep-end reflection & open-session merging (Calendar & Tasks)', () => {
+  const profile: BabyProfile = {
+    id: 'default',
+    name: '아기',
+    birthDate: '2026-01-01',
+    customSlotLabel: '안약',
+    updatedAt: '2026-11-29T00:00:00Z',
+  };
+  const now = new Date('2026-11-29T16:30:00+09:00');
+
+  it('closes an existing open nap in-place from Calendar [기록] 낮잠 종료 without duplicating', () => {
+    const openNap = makeRec({
+      id: 'gcal_nap_open',
+      importHash: 'gcal:nap_open',
+      type: 'nap',
+      startTime: '2026-11-29T14:45:00',
+      endTime: undefined,
+      durationMin: undefined,
+      amountMl: undefined,
+      memo: '시작',
+      createdBy: '엄마',
+      updatedAt: '2026-11-29T05:45:00.000Z',
+    });
+
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'nap_end_ev',
+          summary: '[기록] 낮잠 종료',
+          start: { dateTime: '2026-11-29T16:00:00+09:00' },
+          end: { dateTime: '2026-11-29T17:00:00+09:00' },
+          updated: '2026-11-29T07:00:00.000Z',
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(snapshot, [openNap], profile, '엄마', now, 'cg_mom');
+    expect(res.newRecords).toHaveLength(0);
+    expect(res.updatedRecords).toHaveLength(1);
+    expect(res.updatedRecords[0].id).toBe('gcal_nap_open');
+    expect(res.updatedRecords[0].startTime).toBe('2026-11-29T14:45:00');
+    expect(res.updatedRecords[0].endTime).toBe('2026-11-29T16:00:00');
+    expect(res.updatedRecords[0].durationMin).toBe(75);
+    expect(res.updatedRecords[0].memo).toBeUndefined();
+    expect(res.updatedRecords[0].updatedBy).toBe('cg_mom');
+    expect(res.updatedRecords[0].updatedAt > openNap.updatedAt).toBe(true);
+    expect(res.cleanupTargets).toEqual([{ calendarId: 'primary', eventId: 'nap_end_ev' }]);
+  });
+
+  it('closes overnight open night_sleep via [기록] 밤잠 종료 and generic [기록] 기상', () => {
+    const openNight = makeRec({
+      id: 'night_open',
+      type: 'night_sleep',
+      startTime: '2026-11-28T21:30:00',
+      endTime: undefined,
+      durationMin: undefined,
+      amountMl: undefined,
+      createdBy: '엄마',
+      updatedAt: '2026-11-28T12:30:00.000Z',
+    });
+
+    const nightEndSnap: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'night_end_ev',
+          summary: '[기록] 밤잠 종료',
+          start: { dateTime: '2026-11-29T06:40:00+09:00' },
+          end: { dateTime: '2026-11-29T07:40:00+09:00' },
+          updated: '2026-11-28T21:40:00.000Z',
+        },
+      ],
+    };
+    const r1 = ingestCalendarInboxEvents(nightEndSnap, [openNight], profile, '엄마', now, 'cg_mom');
+    expect(r1.newRecords).toHaveLength(0);
+    expect(r1.updatedRecords).toHaveLength(1);
+    expect(r1.updatedRecords[0].type).toBe('night_sleep');
+    expect(r1.updatedRecords[0].endTime).toBe('2026-11-29T06:40:00');
+    expect(r1.updatedRecords[0].durationMin).toBe(550);
+
+    const wakeSnap: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'wake_ev',
+          summary: '[기록] 기상',
+          start: { dateTime: '2026-11-29T06:45:00+09:00' },
+          end: { dateTime: '2026-11-29T07:45:00+09:00' },
+          updated: '2026-11-28T21:45:00.000Z',
+        },
+      ],
+    };
+    const r2 = ingestCalendarInboxEvents(wakeSnap, [openNight], profile, '엄마', now, 'cg_mom');
+    expect(r2.newRecords).toHaveLength(0);
+    expect(r2.updatedRecords).toHaveLength(1);
+    expect(r2.updatedRecords[0].type).toBe('night_sleep');
+    expect(r2.updatedRecords[0].endTime).toBe('2026-11-29T06:45:00');
+    expect(r2.updatedRecords[0].durationMin).toBe(555);
+  });
+
+  it('sorts out-of-order start and end events chronologically in one snapshot', () => {
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'end_first',
+          summary: '[기록] 낮잠 종료',
+          start: { dateTime: '2026-11-29T16:00:00+09:00' },
+          end: { dateTime: '2026-11-29T17:00:00+09:00' },
+          updated: '2026-11-29T07:00:00.000Z',
+        },
+        {
+          id: 'start_second',
+          summary: '[기록] 낮잠 시작',
+          start: { dateTime: '2026-11-29T14:45:00+09:00' },
+          end: { dateTime: '2026-11-29T15:45:00+09:00' },
+          updated: '2026-11-29T05:45:00.000Z',
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(snapshot, [], profile, '엄마', now, 'cg_mom');
+    expect(res.newRecords).toHaveLength(1);
+    expect(res.updatedRecords).toHaveLength(0);
+    expect(res.newRecords[0].startTime).toBe('2026-11-29T14:45:00');
+    expect(res.newRecords[0].endTime).toBe('2026-11-29T16:00:00');
+    expect(res.newRecords[0].durationMin).toBe(75);
+    expect(res.newRecords[0].memo).toBeUndefined();
+    expect(res.cleanupTargets).toHaveLength(2);
+  });
+
+  it('merges a full-range [기록] 낮잠 onto an existing open nap within ±10 min', () => {
+    const openNap = makeRec({
+      id: 'open_nap_1445',
+      type: 'nap',
+      startTime: '2026-11-29T14:45:00',
+      endTime: undefined,
+      durationMin: undefined,
+      amountMl: undefined,
+      createdBy: '엄마',
+      updatedAt: '2026-11-29T05:45:00.000Z',
+    });
+
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'full_range_nap',
+          summary: '[기록] 낮잠',
+          start: { dateTime: '2026-11-29T14:50:00+09:00' },
+          end: { dateTime: '2026-11-29T16:00:00+09:00' },
+          updated: '2026-11-29T07:01:00.000Z',
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(snapshot, [openNap], profile, '엄마', now, 'cg_mom');
+    expect(res.newRecords).toHaveLength(0);
+    expect(res.updatedRecords).toHaveLength(1);
+    expect(res.updatedRecords[0].id).toBe('open_nap_1445');
+    expect(res.updatedRecords[0].endTime).toBe('2026-11-29T16:00:00');
+    expect(res.updatedRecords[0].durationMin).toBe(75);
+  });
+
+  it('is idempotent when [기록] 낮잠 종료 arrives for an already-closed nap', () => {
+    const closedNap = makeRec({
+      id: 'closed_nap',
+      type: 'nap',
+      startTime: '2026-11-29T14:45:00',
+      endTime: '2026-11-29T16:00:00',
+      durationMin: 75,
+      amountMl: undefined,
+    });
+
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'nap_end_repeat',
+          summary: '[기록] 낮잠 종료',
+          start: { dateTime: '2026-11-29T16:01:00+09:00' },
+          end: { dateTime: '2026-11-29T17:01:00+09:00' },
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(snapshot, [closedNap], profile, '엄마', now, 'cg_mom');
+    expect(res.newRecords).toHaveLength(0);
+    expect(res.updatedRecords).toHaveLength(0);
+    expect(res.cleanupTargets).toEqual([{ calendarId: 'primary', eventId: 'nap_end_repeat' }]);
+  });
+
+  it('sets updatedBy when closing a spouse-created open sleep so delta upload includes it', () => {
+    const spouseOpenNap = makeRec({
+      id: 'spouse_nap',
+      type: 'nap',
+      startTime: '2026-11-29T14:45:00',
+      endTime: undefined,
+      durationMin: undefined,
+      amountMl: undefined,
+      createdBy: '아빠',
+      updatedAt: '2026-11-29T05:45:00.000Z',
+    });
+
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'mom_closes_nap',
+          summary: '[기록] 낮잠 종료',
+          start: { dateTime: '2026-11-29T15:45:00+09:00' },
+          updated: '2026-11-29T06:45:00.000Z',
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(
+      snapshot,
+      [spouseOpenNap],
+      profile,
+      '엄마',
+      now,
+      'cg_mom'
+    );
+    expect(res.updatedRecords).toHaveLength(1);
+    expect(res.updatedRecords[0].updatedBy).toBe('cg_mom');
+    const selected = selectDeltaRecordsForCaregiver(res.updatedRecords, 'cg_mom', '엄마');
+    expect(selected.map((r) => r.id)).toEqual(['spouse_nap']);
+  });
+
+  it('closes an active sleep LiveTimer via Calendar [기록] 낮잠 종료 and returns clearedTimerIds', () => {
+    const timerStartIso = new Date('2026-11-29T14:45:00').toISOString();
+    const timerEndIso = new Date('2026-11-29T16:00:00');
+    const activeNapTimer: LiveTimer = {
+      id: 'timer_cg_dad_nap',
+      type: 'nap',
+      startedAt: timerStartIso,
+      accumulatedPausedMs: 0,
+      leftMs: 0,
+      rightMs: 0,
+      caregiverId: 'cg_dad',
+      caregiverName: '아빠',
+      updatedAt: timerStartIso,
+    };
+
+    const snapshot: CalendarInboxSnapshot = {
+      primaryCalendarId: 'primary',
+      dedicatedEvents: [
+        {
+          id: 'end_timer_ev',
+          summary: '[기록] 낮잠 종료',
+          start: { dateTime: timerEndIso.toISOString() },
+          updated: timerEndIso.toISOString(),
+        },
+      ],
+    };
+
+    const res = ingestCalendarInboxEvents(
+      snapshot,
+      [],
+      profile,
+      '엄마',
+      now,
+      'cg_mom',
+      [activeNapTimer]
+    );
+    expect(res.newRecords).toHaveLength(1);
+    expect(res.updatedRecords).toHaveLength(0);
+    expect(res.newRecords[0].type).toBe('nap');
+    expect(res.newRecords[0].startTime).toBe('2026-11-29T14:45:00');
+    expect(res.newRecords[0].endTime).toBe('2026-11-29T16:00:00');
+    expect(res.newRecords[0].durationMin).toBe(75);
+    expect(res.newRecords[0].createdBy).toBe('아빠');
+    expect(res.newRecords[0].updatedBy).toBe('cg_mom');
+    expect(res.clearedTimerIds).toEqual(['timer_cg_dad_nap']);
+  });
+
+  it('closes an existing open nap from Google Tasks [기록] 낮잠 종료', () => {
+    const openNap = makeRec({
+      id: 'gtask_nap_open',
+      importHash: 'gtask:nap_open',
+      type: 'nap',
+      startTime: '2026-11-29T14:45:00',
+      endTime: undefined,
+      durationMin: undefined,
+      amountMl: undefined,
+      memo: '시작',
+      createdBy: '엄마',
+      updatedAt: '2026-11-29T05:45:00.000Z',
+    });
+
+    const res = ingestTasksInboxRecords(
+      [
+        {
+          id: 'task_nap_end',
+          title: '[기록] 2026-11-29 16:00 | 낮잠 종료',
+          updated: '2026-11-29T07:00:00.000Z',
+        },
+      ],
+      [openNap],
+      profile,
+      '엄마',
+      now,
+      'cg_mom'
+    );
+
+    expect(res.newRecords).toHaveLength(0);
+    expect(res.updatedRecords).toHaveLength(1);
+    expect(res.updatedRecords[0].id).toBe('gtask_nap_open');
+    expect(res.updatedRecords[0].endTime).toBe('2026-11-29T16:00:00');
+    expect(res.updatedRecords[0].durationMin).toBe(75);
+    expect(res.updatedRecords[0].memo).toBeUndefined();
+    expect(res.updatedRecords[0].updatedBy).toBe('cg_mom');
+    expect(res.cleanupTaskIds).toEqual(['task_nap_end']);
   });
 });

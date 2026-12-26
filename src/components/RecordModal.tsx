@@ -83,7 +83,7 @@ export function RecordModal({
   const meta = RECORD_META[type];
 
   const [startLocal, setStartLocal] = useState(toDatetimeLocal(editingRecord?.startTime));
-  const [hasEnd, setHasEnd] = useState(Boolean(editingRecord?.endTime || editingRecord?.durationMin));
+  const [hasEnd, setHasEnd] = useState(Boolean(editingRecord?.endTime));
   const [endLocal, setEndLocal] = useState(toDatetimeLocal(editingRecord?.endTime));
   const [durationMin, setDurationMin] = useState<string>(
     editingRecord?.durationMin !== undefined ? String(editingRecord.durationMin) : ''
@@ -150,7 +150,7 @@ export function RecordModal({
     if (!open) return;
     const t = editingRecord?.type ?? initialType;
     setStartLocal(toDatetimeLocal(editingRecord?.startTime));
-    setHasEnd(Boolean(editingRecord?.endTime || editingRecord?.durationMin));
+    setHasEnd(Boolean(editingRecord?.endTime));
     setEndLocal(toDatetimeLocal(editingRecord?.endTime));
     setDurationMin(editingRecord?.durationMin !== undefined ? String(editingRecord.durationMin) : '');
     setBreastSide(editingRecord?.breastSide ?? recommendedBreastSide ?? 'left');

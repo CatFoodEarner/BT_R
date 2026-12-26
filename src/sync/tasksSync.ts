@@ -4,6 +4,7 @@ import { calculateAgeMonths, estimatePercentile } from '../data/growthStandards'
 import {
   type BabyProfile,
   type BabyRecord,
+  type LiveTimer,
   type RecordType,
   type ScheduleItem,
   STOOL_COLORS,
@@ -21,6 +22,7 @@ import {
   formatElapsedKorean,
   getLatestByCategory,
 } from '../utils/stats';
+import { resolveSleepInboxRecord } from './sleepInbox';
 
 const TASKS_API = 'https://tasks.googleapis.com/tasks/v1';
 const MAX_TASK_NOTES_LEN = 7500; // Google Tasks notes limit is 8192 chars
@@ -252,12 +254,16 @@ export interface TasksSnapshot {
 
 export interface TasksInboxIngestResult {
   newRecords: BabyRecord[];
+  updatedRecords: BabyRecord[];
+  clearedTimerIds: string[];
   cleanupTaskIds: string[];
   skippedTasks: string[];
 }
 
 export interface TasksSnapshotIngestResult {
   newRecords: BabyRecord[];
+  updatedRecords: BabyRecord[];
+  clearedTimerIds: string[];
   cleanupTargets: TasksCleanupTarget[];
   skippedTasks: string[];
 }
@@ -487,6 +493,9 @@ function detectRecordType(
   if (/낮잠/.test(matchTarget)) return { type: 'nap' };
   if (/수면|잠/.test(matchTarget)) {
     return { type: startHour >= 19 || startHour < 6 ? 'night_sleep' : 'nap' };
+  }
+  if (/기상|일어남|일어났|잠\s*깸|잠\s*깼|^깸$|^깼/.test(matchTarget)) {
+    return { type: startHour >= 4 && startHour < 11 ? 'night_sleep' : 'nap' };
   }
   if (/기저귀|소변|대변|배변|쉬야|응가/.test(matchTarget)) return { type: 'diaper' };
   if (/위생/.test(cat)) {
@@ -797,62 +806,181 @@ export function parseTaskInboxItem(
   return record;
 }
 
-export function ingestTasksInboxRecords(
-  existingTasks: TaskResource[],
+function ingestTaskCandidates(
+  candidates: { listId: string; task: TaskResource }[],
   existingRecords: BabyRecord[],
   profile: BabyProfile,
   caregiverAuthor: string,
-  now: Date = new Date()
-): TasksInboxIngestResult {
+  now: Date = new Date(),
+  caregiverId?: string,
+  activeTimers?: LiveTimer[]
+): TasksSnapshotIngestResult {
   // Gate 1: include tombstones (deletedAt) so previously deleted gtask records are never resurrected
   const existingIdSet = new Set<string>();
   const existingHashSet = new Set<string>();
   // Gate 2: active content signatures to avoid Gemini double-writes or duplicate manual entries
   const activeContentKeys = new Set<string>();
+  const workingRecordsMap = new Map<string, BabyRecord>();
 
   for (const r of existingRecords) {
     existingIdSet.add(r.id);
     if (r.importHash) existingHashSet.add(r.importHash);
     if (!r.deletedAt) activeContentKeys.add(recordContentKey(r));
+    workingRecordsMap.set(r.id, r);
   }
 
-  const newRecords: BabyRecord[] = [];
-  const cleanupTaskIds: string[] = [];
+  const cleanupTargets: TasksCleanupTarget[] = [];
   const skippedTasks: string[] = [];
 
-  for (const task of existingTasks) {
-    if (task.status === 'completed') continue;
+  interface ParsedTaskCandidate {
+    order: number;
+    listId: string;
+    task: TaskResource;
+    parsed: BabyRecord;
+  }
+
+  const parsedCandidates: ParsedTaskCandidate[] = [];
+
+  candidates.forEach(({ listId, task }, order) => {
+    if (task.status === 'completed') return;
     const title = (task.title ?? '').trim();
-    if (!/^\[(기록|입력)\]/.test(title)) continue;
+    if (!/^\[(기록|입력)\]/.test(title)) return;
 
     const gtaskId = `gtask_${task.id}`;
     const gtaskHash = `gtask:${task.id}`;
 
     if (existingIdSet.has(gtaskId) || existingHashSet.has(gtaskHash)) {
-      cleanupTaskIds.push(task.id);
-      continue;
+      cleanupTargets.push({ listId, taskId: task.id });
+      return;
     }
 
     const parsed = parseTaskInboxItem(task, profile, caregiverAuthor, now);
     if (!parsed) {
       skippedTasks.push(title);
+      return;
+    }
+
+    parsedCandidates.push({ order, listId, task, parsed });
+  });
+
+  parsedCandidates.sort((a, b) => {
+    const cmp = a.parsed.startTime.localeCompare(b.parsed.startTime);
+    if (cmp !== 0) return cmp;
+    const upCmp = (a.task.updated ?? '').localeCompare(b.task.updated ?? '');
+    if (upCmp !== 0) return upCmp;
+    return a.order - b.order;
+  });
+
+  const newRecords: BabyRecord[] = [];
+  const updatedRecords: BabyRecord[] = [];
+  const newIndexById = new Map<string, number>();
+  const updatedIndexById = new Map<string, number>();
+  const clearedTimerIds: string[] = [];
+  let timersPool = [...(activeTimers ?? [])];
+
+  for (const item of parsedCandidates) {
+    const { listId, task, parsed } = item;
+    if (
+      existingIdSet.has(parsed.id) ||
+      (parsed.importHash && existingHashSet.has(parsed.importHash))
+    ) {
+      cleanupTargets.push({ listId, taskId: task.id });
       continue;
     }
 
-    const contentKey = recordContentKey(parsed);
+    const rawText = `${task.title ?? ''} ${task.notes ?? ''}`.trim();
+    const outcome = resolveSleepInboxRecord({
+      parsed,
+      rawText,
+      hasExplicitEnd: Boolean(parsed.endTime),
+      existingRecords: Array.from(workingRecordsMap.values()),
+      activeTimers: timersPool,
+      caregiverId,
+    });
+
+    if (outcome.kind === 'noop_duplicate') {
+      existingIdSet.add(parsed.id);
+      if (parsed.importHash) existingHashSet.add(parsed.importHash);
+      cleanupTargets.push({ listId, taskId: task.id });
+      continue;
+    }
+
+    if (outcome.kind === 'update') {
+      const updated = outcome.record;
+      workingRecordsMap.set(updated.id, updated);
+      activeContentKeys.add(recordContentKey(updated));
+      if (newIndexById.has(updated.id)) {
+        newRecords[newIndexById.get(updated.id)!] = updated;
+      } else if (updatedIndexById.has(updated.id)) {
+        updatedRecords[updatedIndexById.get(updated.id)!] = updated;
+      } else {
+        updatedIndexById.set(updated.id, updatedRecords.length);
+        updatedRecords.push(updated);
+      }
+      existingIdSet.add(parsed.id);
+      if (parsed.importHash) existingHashSet.add(parsed.importHash);
+      cleanupTargets.push({ listId, taskId: task.id });
+      continue;
+    }
+
+    if (outcome.kind === 'insert_and_clear_timer') {
+      const rec = outcome.record;
+      workingRecordsMap.set(rec.id, rec);
+      activeContentKeys.add(recordContentKey(rec));
+      existingIdSet.add(rec.id);
+      if (rec.importHash) existingHashSet.add(rec.importHash);
+      newIndexById.set(rec.id, newRecords.length);
+      newRecords.push(rec);
+      timersPool = timersPool.filter((t) => t.id !== outcome.clearedTimerId);
+      clearedTimerIds.push(outcome.clearedTimerId);
+      cleanupTargets.push({ listId, taskId: task.id });
+      continue;
+    }
+
+    const rec = outcome.record;
+    const contentKey = recordContentKey(rec);
     if (activeContentKeys.has(contentKey)) {
-      cleanupTaskIds.push(task.id);
+      cleanupTargets.push({ listId, taskId: task.id });
       continue;
     }
 
-    existingIdSet.add(parsed.id);
-    if (parsed.importHash) existingHashSet.add(parsed.importHash);
+    existingIdSet.add(rec.id);
+    if (rec.importHash) existingHashSet.add(rec.importHash);
     activeContentKeys.add(contentKey);
-    newRecords.push(parsed);
-    cleanupTaskIds.push(task.id);
+    workingRecordsMap.set(rec.id, rec);
+    newIndexById.set(rec.id, newRecords.length);
+    newRecords.push(rec);
+    cleanupTargets.push({ listId, taskId: task.id });
   }
 
-  return { newRecords, cleanupTaskIds, skippedTasks };
+  return { newRecords, updatedRecords, clearedTimerIds, cleanupTargets, skippedTasks };
+}
+
+export function ingestTasksInboxRecords(
+  existingTasks: TaskResource[],
+  existingRecords: BabyRecord[],
+  profile: BabyProfile,
+  caregiverAuthor: string,
+  now: Date = new Date(),
+  caregiverId?: string,
+  activeTimers?: LiveTimer[]
+): TasksInboxIngestResult {
+  const res = ingestTaskCandidates(
+    existingTasks.map((task) => ({ listId: 'local', task })),
+    existingRecords,
+    profile,
+    caregiverAuthor,
+    now,
+    caregiverId,
+    activeTimers
+  );
+  return {
+    newRecords: res.newRecords,
+    updatedRecords: res.updatedRecords,
+    clearedTimerIds: res.clearedTimerIds,
+    cleanupTaskIds: res.cleanupTargets.map((t) => t.taskId),
+    skippedTasks: res.skippedTasks,
+  };
 }
 
 export function ingestTasksInboxFromSnapshot(
@@ -860,38 +988,31 @@ export function ingestTasksInboxFromSnapshot(
   existingRecords: BabyRecord[],
   profile: BabyProfile,
   caregiverAuthor: string,
-  now: Date = new Date()
+  now: Date = new Date(),
+  caregiverId?: string,
+  activeTimers?: LiveTimer[]
 ): TasksSnapshotIngestResult {
-  const firstRes = ingestTasksInboxRecords(
-    snapshot.existingTasks,
+  const candidates: { listId: string; task: TaskResource }[] = snapshot.existingTasks.map(
+    (task) => ({ listId: snapshot.tasksListId, task })
+  );
+  if (
+    snapshot.tasksListId !== '@default' &&
+    snapshot.defaultTasks &&
+    snapshot.defaultTasks.length > 0
+  ) {
+    for (const task of snapshot.defaultTasks) {
+      candidates.push({ listId: '@default', task });
+    }
+  }
+  return ingestTaskCandidates(
+    candidates,
     existingRecords,
     profile,
     caregiverAuthor,
-    now
+    now,
+    caregiverId,
+    activeTimers
   );
-  const cleanupTargets: TasksCleanupTarget[] = firstRes.cleanupTaskIds.map((taskId) => ({
-    listId: snapshot.tasksListId,
-    taskId,
-  }));
-  const newRecords = [...firstRes.newRecords];
-  const skippedTasks = [...firstRes.skippedTasks];
-
-  if (snapshot.tasksListId !== '@default' && snapshot.defaultTasks && snapshot.defaultTasks.length > 0) {
-    const secondRes = ingestTasksInboxRecords(
-      snapshot.defaultTasks,
-      [...existingRecords, ...firstRes.newRecords],
-      profile,
-      caregiverAuthor,
-      now
-    );
-    newRecords.push(...secondRes.newRecords);
-    for (const taskId of secondRes.cleanupTaskIds) {
-      cleanupTargets.push({ listId: '@default', taskId });
-    }
-    skippedTasks.push(...secondRes.skippedTasks);
-  }
-
-  return { newRecords, cleanupTargets, skippedTasks };
 }
 
 export async function findOrCreateTaskList(
